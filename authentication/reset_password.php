@@ -2,6 +2,9 @@
 require_once __DIR__ . '/../includes/session_boot.php';
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/password_policy.php';
+
+hp_password_ensure_schema($pdo);
 
 if (!isset($_SESSION['code_verified']) || $_SESSION['code_verified'] !== true) {
     header("Location: /authentication/forgot_password");
@@ -16,24 +19,53 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     $confirm_password = $_POST['confirm_password'];
     $email = $_SESSION['reset_email'];
 
-    if (strlen($new_password) < 6) {
-        $error_message = "Password must be at least 6 characters long.";
+    $password_check = hp_password_validate($new_password);
+
+    if (!$password_check['ok']) {
+        $error_message = implode(' ', $password_check['errors']);
     } elseif ($new_password !== $confirm_password) {
         $error_message = "Passwords do not match.";
     } else {
-        $hashed_password = password_hash($new_password, PASSWORD_DEFAULT);
+        $lookup = $pdo->prepare("SELECT user_id, password_hash, password FROM Users WHERE email = :email LIMIT 1");
+        $lookup->execute(['email' => $email]);
+        $reset_user = $lookup->fetch();
 
-        $stmt = $pdo->prepare("UPDATE Users SET password_hash = :hash, reset_code = NULL, code_expires = NULL WHERE email = :email");
-        $stmt->execute([
-            'hash' => $hashed_password,
-            'email' => $email
-        ]);
+        $current_hash = '';
+        if ($reset_user) {
+            $current_hash = (string) ($reset_user['password_hash'] ?? '');
+            if ($current_hash === '') {
+                $current_hash = (string) ($reset_user['password'] ?? '');
+            }
+        }
 
-        session_unset();
-        session_destroy();
+        if (!$reset_user) {
+            $error_message = "We could not find your account. Please start the reset process again.";
+        } elseif ($current_hash !== '' && password_verify($new_password, $current_hash)) {
+            $error_message = "Your new password must be different from your current password.";
+        } elseif (hp_password_reused($pdo, (int) $reset_user['user_id'], $new_password)) {
+            $error_message = "You cannot reuse any of your last " . HP_PASSWORD_HISTORY_LIMIT . " passwords. Please choose a new one.";
+        } else {
+            $hashed_password = password_hash($new_password, PASSWORD_DEFAULT);
 
-        header("Location: /authentication/login?reset=success");
-        exit;
+            $stmt = $pdo->prepare("UPDATE Users SET password_hash = :hash, password = :hash2, reset_code = NULL, code_expires = NULL WHERE email = :email");
+            $stmt->execute([
+                'hash' => $hashed_password,
+                'hash2' => $hashed_password,
+                'email' => $email
+            ]);
+
+            hp_password_mark_changed($pdo, (int) $reset_user['user_id']);
+            if ($current_hash !== '' && hp_password_history_count($pdo, (int) $reset_user['user_id']) === 0) {
+                hp_password_record($pdo, (int) $reset_user['user_id'], $current_hash);
+            }
+            hp_password_record($pdo, (int) $reset_user['user_id'], $hashed_password);
+
+            session_unset();
+            session_destroy();
+
+            header("Location: /authentication/login?reset=success");
+            exit;
+        }
     }
 }
 ?>
@@ -175,12 +207,22 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             <form class="space-y-5" id="resetForm" method="POST" action="reset_password">
                     <?php echo get_csrf_input(); ?>
                 <div class="input-group relative anim-slide-up anim-slide-up-3">
-                    <input class="form-input w-full h-12 px-4 pr-11 rounded-xl bg-gray-50/80 text-sm font-medium text-gray-900" id="password" name="new_password" placeholder=" " required minlength="6" type="password" oninput="checkStrength()"/>
+                    <input class="form-input w-full h-12 px-4 pr-11 rounded-xl bg-gray-50/80 text-sm font-medium text-gray-900" id="password" name="new_password" placeholder=" " required minlength="8" type="password" oninput="checkStrength(); updatePasswordRules();"/>
                     <label class="absolute left-4 top-3 text-sm text-gray-400 font-medium" for="password">New password</label>
                     <button class="absolute right-3 top-1/2 -translate-y-1/2 text-gray-300 hover:text-gray-600 transition-colors" onclick="togglePw('password', this)" type="button">
                         <span class="material-symbols-outlined text-[20px]">visibility</span>
                     </button>
                 </div>
+
+                <!-- Password policy checklist -->
+                <div class="mt-2 grid grid-cols-1 gap-1 text-[11px] text-gray-400" id="pwRules">
+                    <p data-pw-rule="length">At least 8 characters (12–16 recommended)</p>
+                    <p data-pw-rule="case">Uppercase and lowercase letters</p>
+                    <p data-pw-rule="number">At least one number</p>
+                    <p data-pw-rule="symbol">At least one symbol (! @ # $ %)</p>
+                    <p data-pw-rule="charset">No emojis, spaces or non-English characters</p>
+                </div>
+                <p class="text-[11px] text-gray-400">Passwords expire every 180 days, and your last 5 passwords cannot be reused.</p>
 
                 <!-- Strength -->
                 <div class="-mt-2 flex items-center gap-2" id="strengthWrap" style="display:none;">
@@ -248,11 +290,37 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
         else { msg.textContent = 'Passwords do not match'; msg.className = 'text-[11px] font-bold text-red-500'; }
     }
 
+    function passwordPolicyState(pw) {
+        return {
+            length: pw.length >= 8 && pw.length <= 128,
+            case: /[a-z]/.test(pw) && /[A-Z]/.test(pw),
+            number: /[0-9]/.test(pw),
+            symbol: /[^A-Za-z0-9]/.test(pw),
+            charset: /^[\x21-\x7E]+$/.test(pw)
+        };
+    }
+
+    function updatePasswordRules() {
+        const state = passwordPolicyState(document.getElementById('password').value);
+        document.querySelectorAll('#pwRules [data-pw-rule]').forEach(function (p) {
+            const ok = !!state[p.dataset.pwRule];
+            p.classList.toggle('text-emerald-600', ok);
+            p.classList.toggle('font-semibold', ok);
+            p.classList.toggle('text-gray-400', !ok);
+        });
+    }
+
     document.getElementById('password').addEventListener('input', checkMatch);
 
     document.getElementById('resetForm').addEventListener('submit', function(e) {
         const pw = document.getElementById('password').value;
         const cpw = document.getElementById('confirm-password').value;
+        const state = passwordPolicyState(pw);
+        if (!Object.values(state).every(Boolean)) {
+            e.preventDefault();
+            alert('Your password does not meet the requirements: at least 8 characters with uppercase, lowercase, a number and a symbol. Emojis and spaces are not allowed.');
+            return;
+        }
         if (pw !== cpw) { e.preventDefault(); alert('Passwords do not match.'); }
     });
 
@@ -267,6 +335,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     });
     window.addEventListener('DOMContentLoaded', syncFloatingLabels);
     window.addEventListener('load', syncFloatingLabels);
+    window.addEventListener('DOMContentLoaded', updatePasswordRules);
 </script>
 </body>
 </html>

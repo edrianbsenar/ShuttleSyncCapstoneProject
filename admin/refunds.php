@@ -14,6 +14,7 @@ if ($_SESSION['role'] !== 'Admin' && $_SESSION['role'] !== 'Head Manager') {
 
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/mail_helper.php';
 
 $success_message = '';
 $error_message = '';
@@ -68,15 +69,26 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
                 $recipient = filter_var($refund_owner['email'] ?? '', FILTER_VALIDATE_EMAIL);
                 if ($recipient) {
                     $subject = 'HI-POWER refund request approved';
-                    $body = "Hello " . ($refund_owner['full_name'] ?: 'Customer') . ",\n\n"
+                    $body = "<div style='font-family:Arial,Helvetica,sans-serif;color:#0b1c30;'>"
+                        . "<h2 style='color:#ff5722;'>Refund Request Approved</h2>"
+                        . "<p>Hello <b>" . htmlspecialchars($refund_owner['full_name'] ?: 'Customer', ENT_QUOTES, 'UTF-8') . "</b>,</p>"
+                        . "<p>Your refund request <b>" . htmlspecialchars($refund_ref, ENT_QUOTES, 'UTF-8') . "</b> has been approved by HI-POWER.</p>"
+                        . "<p>Approved and verified requests qualify for a <b>100% full refund</b> of the total amount paid. "
+                        . "Our team will process your refund and contact you if any additional verification is needed.</p>"
+                        . "<p>If you have questions, reply to this email or contact support@hipowerbc.xyz.</p>"
+                        . "<p>Thank you,<br>HI-POWER Support</p></div>";
+                    $alt = "Hello " . ($refund_owner['full_name'] ?: 'Customer') . ",\n\n"
                         . "Your refund request " . $refund_ref . " has been approved by HI-POWER.\n\n"
                         . "Approved and verified requests qualify for a 100% full refund of the total amount paid.\n"
                         . "Our team will process your refund and contact you if any additional verification is needed.\n\n"
                         . "If you have questions, reply to this email or contact support@hipowerbc.xyz.\n\n"
                         . "Thank you,\nHI-POWER Support";
-                    // Same as send_code.php: fire the mail and move on (no SMTP, no error shown).
-                    mail($recipient, $subject, $body);
-                    $success_message .= " Approval email sent to " . $recipient . ".";
+                    // Mail failures are logged by the helper and never undo the approval.
+                    if (hp_mail_send($recipient, $refund_owner['full_name'] ?: 'Customer', $subject, $body, $alt)) {
+                        $success_message .= " Approval email sent to " . $recipient . ".";
+                    } else {
+                        $error_message = "Refund approved, but the approval email could not be sent. Check the server mail log.";
+                    }
                 } else {
                     $error_message = "Refund request approved, but the customer's account email is missing or invalid.";
                 }

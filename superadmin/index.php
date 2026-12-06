@@ -2,6 +2,9 @@
 require_once __DIR__ . '/guard.php';
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/password_policy.php';
+
+hp_password_ensure_schema($pdo);
 
 $VALID_ROLES = ['Player', 'Admin'];
 $VALID_STATUSES = ['Active', 'Disabled'];
@@ -29,6 +32,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception("Please fill in all required fields for the admin account.");
             }
 
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                throw new Exception("Please enter a valid email address.");
+            }
+
+            $password_check = hp_password_validate($password);
+            if (!$password_check['ok']) {
+                throw new Exception(implode(' ', $password_check['errors']));
+            }
+
             $chk = $pdo->prepare("SELECT COUNT(*) FROM Users WHERE email = ?");
             $chk->execute([$email]);
             if ($chk->fetchColumn() > 0) {
@@ -39,6 +51,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $stmt = $pdo->prepare("INSERT INTO Users (full_name, email, password, password_hash, role, account_status, created_at) VALUES (?, ?, ?, ?, 'Admin', 'Active', NOW())");
             $stmt->execute([$full_name, $email, $hashed_password, $hashed_password]);
+
+            $new_admin_id = (int) $pdo->lastInsertId();
+            hp_password_mark_changed($pdo, $new_admin_id);
+            hp_password_record($pdo, $new_admin_id, $hashed_password);
 
             $success_message = "New admin account successfully created for " . htmlspecialchars($full_name) . "!";
         } catch (Exception $e) {
@@ -338,9 +354,10 @@ $role_badge = [
             </div>
             <div>
                 <label class="block text-xs font-bold text-slate-600 uppercase tracking-widest mb-1.5">Temporary Password</label>
-                <input type="password" name="password" required 
+                <input type="password" name="password" required minlength="8" maxlength="128" autocomplete="new-password"
                        class="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:border-[#FF5722] focus:ring-2 focus:ring-[#FF5722]/20 focus:placeholder-transparent transition-all" 
                        placeholder="••••••••">
+                <p class="mt-1.5 text-[11px] text-slate-400">8+ characters with uppercase, lowercase, a number and a symbol. No emojis or spaces.</p>
             </div>
             <div class="flex gap-3 pt-2">
                 <button type="button" onclick="closeCreateAdminModal()" class="flex-1 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-sm transition-all">Cancel</button>

@@ -15,6 +15,7 @@ require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
 require_once __DIR__ . '/../includes/notification_helper.php';
 require_once __DIR__ . '/../includes/inventory_helper.php';
+require_once __DIR__ . '/../includes/mail_helper.php';
 
 inventory_ensure_schema($pdo);
 
@@ -29,6 +30,9 @@ $error_message = '';
 if ($_SERVER["REQUEST_METHOD"] == "POST" && ($_POST['action'] ?? '') === 'verify_payment') {
     verify_csrf_token();
     $payment_id = (int)($_POST['payment_id'] ?? 0);
+
+    $confirmed_bookings = [];
+    $verified_orders = [];
 
     try {
         $pdo->beginTransaction();
@@ -48,7 +52,11 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && ($_POST['action'] ?? '') === 'verify
                 if (!empty($row['order_id'])) {
                     // Payment settled -> order awaits fulfillment ('Pending').
                     $pdo->prepare("UPDATE Orders SET status = 'Pending' WHERE order_id = ? AND status IN ('Pending Payment', 'Confirmed')")->execute([$row['order_id']]);
-                    
+
+                    // This payment just moved Pending Payment -> Verified, so
+                    // the shop order has been accepted. Email after commit.
+                    $verified_orders[] = (int)$row['order_id'];
+
                     // Notify player
                     try {
                         notify_order_status_change($pdo, $row['order_id'], 'Pending Payment', 'Pending');
@@ -69,13 +77,18 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && ($_POST['action'] ?? '') === 'verify
                 }
             } elseif ($row['item_type'] === 'booking') {
                 if (!empty($row['booking_id'])) {
-                    $pdo->prepare("UPDATE Bookings SET status = 'Confirmed' WHERE booking_id = ? AND status = 'Pending Payment'")->execute([$row['booking_id']]);
-                    
-                    // Notify player
-                    try {
-                        notify_booking_status_change($pdo, $row['booking_id'], 'Pending Payment', 'Confirmed', null);
-                    } catch (Exception $e) {
-                        error_log("Notification failed: " . $e->getMessage());
+                    $confirm = $pdo->prepare("UPDATE Bookings SET status = 'Confirmed' WHERE booking_id = ? AND status = 'Pending Payment'");
+                    $confirm->execute([$row['booking_id']]);
+
+                    if ($confirm->rowCount() > 0) {
+                        $confirmed_bookings[] = (int)$row['booking_id'];
+
+                        // Notify player
+                        try {
+                            notify_booking_status_change($pdo, $row['booking_id'], 'Pending Payment', 'Confirmed', null);
+                        } catch (Exception $e) {
+                            error_log("Notification failed: " . $e->getMessage());
+                        }
                     }
                 }
             }
@@ -83,6 +96,40 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && ($_POST['action'] ?? '') === 'verify
 
         $pdo->commit();
         $success_message = "Payment verified. Linked orders and bookings are now confirmed.";
+
+        // Email players only after the database change is committed. Mail
+        // failures are logged by the helper and never undo the confirmation.
+        if (!empty($confirmed_bookings)) {
+            $emailed = 0;
+            foreach (array_unique($confirmed_bookings) as $confirmed_booking_id) {
+                try {
+                    if (hp_mail_booking_confirmed($pdo, $confirmed_booking_id)) {
+                        $emailed++;
+                    }
+                } catch (Throwable $e) {
+                    error_log('Booking confirmation email failed: ' . $e->getMessage());
+                }
+            }
+            if ($emailed > 0) {
+                $success_message .= " Confirmation email sent for {$emailed} booking(s).";
+            }
+        }
+
+        if (!empty($verified_orders)) {
+            $orders_emailed = 0;
+            foreach (array_unique($verified_orders) as $accepted_order_id) {
+                try {
+                    if (hp_mail_order_confirmed($pdo, $accepted_order_id)) {
+                        $orders_emailed++;
+                    }
+                } catch (Throwable $e) {
+                    error_log('Order confirmation email failed: ' . $e->getMessage());
+                }
+            }
+            if ($orders_emailed > 0) {
+                $success_message .= " Order confirmation email sent for {$orders_emailed} order(s).";
+            }
+        }
     } catch (Exception $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $error_message = "Verification failed: " . $e->getMessage();
@@ -235,7 +282,7 @@ foreach ($payments as $p) { if ($p['status'] === 'Pending Payment') $pending_cou
     <div class="flex items-center justify-between mb-6">
         <div>
             <h1 class="text-2xl font-bold text-on-surface">Payments</h1>
-            <p class="text-sm text-on-surface-variant">Tap a row to inspect and verify GCash/Maya or Pay-at-Counter payments</p>
+            <p class="text-sm text-on-surface-variant">Tap a row to inspect and verify GCash/Maya or Pay at the Counter payments</p>
         </div>
         <?php if ($pending_count > 0): ?>
             <span class="badge-pending px-3 py-1.5 rounded-full text-xs font-bold"><?php echo $pending_count; ?> pending</span>
@@ -349,7 +396,7 @@ foreach ($payments as $p) { if ($p['status'] === 'Pending Payment') $pending_cou
                     <p class="text-[10px] font-bold text-outline uppercase tracking-widest mb-2">Payment Method</p>
                     <div class="w-full h-44 rounded-xl border border-dashed border-amber-300 bg-amber-50 flex flex-col items-center justify-center text-center px-4">
                         <span class="material-symbols-outlined text-amber-500 text-4xl">storefront</span>
-                        <p class="mt-2 text-sm font-bold text-amber-700">Pay at Counter</p>
+                        <p class="mt-2 text-sm font-bold text-amber-700">Pay at the Counter</p>
                         <p class="text-[11px] text-amber-600 mt-1">No online receipt required. Confirm when cash is received.</p>
                     </div>
                     <?php endif; ?>

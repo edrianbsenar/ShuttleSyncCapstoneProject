@@ -9,6 +9,7 @@ header('Content-Type: application/json');
 require_once __DIR__ . '/../includes/config.php';
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/notification_helper.php';
+require_once __DIR__ . '/../includes/mail_helper.php';
 
 Config::load();
 
@@ -21,6 +22,12 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {
 $user_id = $_SESSION['user_id'];
 $action = $_GET['action'] ?? $_POST['action'] ?? '';
 $booking_id = (int)($_POST['booking_id'] ?? 0);
+
+// Optional confirmation email from book_and_pay.php. Invalid/blank values are
+// ignored so the account email remains the fallback.
+if ($booking_id > 0 && array_key_exists('notification_email', $_POST)) {
+    hp_save_booking_notification_email($pdo, $booking_id, $user_id, (string)$_POST['notification_email']);
+}
 
 // ==========================================
 // HELPERS
@@ -172,7 +179,15 @@ try {
             } catch (Exception $e) {
                 error_log("Notification failed: " . $e->getMessage());
             }
-            
+
+            // Email the player after the booking is accepted. Mail failures
+            // are logged by the helper and do not fail the payment response.
+            try {
+                hp_mail_booking_confirmed($pdo, $booking_id);
+            } catch (Throwable $e) {
+                error_log('Booking confirmation email failed: ' . $e->getMessage());
+            }
+
             echo json_encode(['success' => true, 'transaction_id' => $txn_id]);
             break;
 

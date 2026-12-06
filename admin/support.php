@@ -14,15 +14,27 @@ if ($_SESSION['role'] !== 'Admin' && $_SESSION['role'] !== 'Head Manager') {
 
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/mail_helper.php';
 
 $success_message = '';
 $error_message = '';
+$table_ready = true;
+
+// Self-healing schema: create the table first, then add reply columns.
+try {
+    $pdo->exec("CREATE TABLE IF NOT EXISTS Support_Tickets (ticket_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, subject VARCHAR(255) NOT NULL, category VARCHAR(64) NOT NULL DEFAULT 'General', message TEXT NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'Open', admin_notes VARCHAR(1000) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NULL DEFAULT NULL, INDEX idx_support_user (user_id), INDEX idx_support_status (status))");
+    hp_ensure_support_ticket_contact_schema($pdo);
+} catch (Throwable $e) {
+    $table_ready = false;
+    error_log('Admin support: schema check failed: ' . $e->getMessage());
+}
 
 // ==========================================
 // HANDLE SUPPORT TICKET ACTIONS
 // ==========================================
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
     verify_csrf_token();
+
     if ($_POST['action'] == 'update_status') {
         try {
             $ticket_id = (int)$_POST['ticket_id'];
@@ -47,6 +59,44 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
             $error_message = "Failed to update support ticket: " . $e->getMessage();
         }
     }
+
+    if ($_POST['action'] == 'send_reply') {
+        try {
+            if (!$table_ready) {
+                throw new Exception("Support ticket email columns are not ready. Run the database upgrade first.");
+            }
+
+            $ticket_id = (int)($_POST['ticket_id'] ?? 0);
+            $reply_text = trim((string)($_POST['reply_text'] ?? ''));
+            if ($ticket_id <= 0) {
+                throw new Exception("Invalid support ticket.");
+            }
+            if ($reply_text === '') {
+                throw new Exception("Please type a reply before sending.");
+            }
+            if (mb_strlen($reply_text) > 5000) {
+                throw new Exception("Reply is too long (maximum 5000 characters).");
+            }
+
+            $recipient_stmt = $pdo->prepare("
+                SELECT COALESCE(NULLIF(TRIM(t.contact_email), ''), u.email) AS reply_email
+                FROM Support_Tickets t
+                LEFT JOIN Users u ON u.user_id = t.user_id
+                WHERE t.ticket_id = ?
+                LIMIT 1
+            ");
+            $recipient_stmt->execute([$ticket_id]);
+            $reply_email = trim((string)($recipient_stmt->fetchColumn() ?? ''));
+
+            if (hp_mail_support_ticket_reply($pdo, $ticket_id, $reply_text)) {
+                $success_message = "Reply emailed to " . ($reply_email !== '' ? $reply_email : 'the customer') . " for ticket #TKT-" . str_pad($ticket_id, 5, '0', STR_PAD_LEFT) . ".";
+            } else {
+                throw new Exception("Email could not be sent. Check the PHP error log and the ticket's reply email address.");
+            }
+        } catch (Exception $e) {
+            $error_message = "Failed to send reply: " . $e->getMessage();
+        }
+    }
 }
 
 // ==========================================
@@ -54,15 +104,14 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
 // ==========================================
 $tickets = [];
 $ticket_metrics = ['open' => 0, 'in_progress' => 0, 'resolved' => 0, 'closed' => 0];
-$table_ready = true;
 
 try {
-    // Ensure Support_Tickets table exists (self-healing for deployments that missed the migration).
-    $pdo->exec("CREATE TABLE IF NOT EXISTS Support_Tickets (ticket_id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, subject VARCHAR(255) NOT NULL, category VARCHAR(64) NOT NULL DEFAULT 'General', message TEXT NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'Open', admin_notes VARCHAR(1000) NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at DATETIME NULL DEFAULT NULL, INDEX idx_support_user (user_id), INDEX idx_support_status (status))");
-
     $tickets = $pdo->query("
-        SELECT t.ticket_id, t.subject, t.category, t.message, t.status, t.admin_notes, t.created_at, t.updated_at,
-               u.full_name, u.email, u.user_id as owner_user_id
+        SELECT t.ticket_id, t.subject, t.category, t.message, t.status, t.admin_notes,
+               t.contact_name, t.contact_email, t.reply_text, t.replied_at, t.created_at, t.updated_at,
+               u.full_name, u.email, u.user_id as owner_user_id,
+               COALESCE(NULLIF(TRIM(t.contact_email), ''), u.email) AS reply_email,
+               COALESCE(NULLIF(TRIM(t.contact_name), ''), u.full_name) AS reply_name
         FROM Support_Tickets t
         LEFT JOIN Users u ON u.user_id = t.user_id
         ORDER BY FIELD(t.status, 'Open', 'In Progress', 'Resolved', 'Closed'), t.created_at DESC
@@ -102,6 +151,42 @@ try {
     <input type="hidden" name="admin_notes" id="sa_notes">
 </form>
 
+<form id="supportReplyForm" method="POST" action="support" style="display:none;">
+    <?php echo get_csrf_input(); ?>
+    <input type="hidden" name="action" value="send_reply">
+    <input type="hidden" name="ticket_id" id="sr_ticket_id">
+    <input type="hidden" name="reply_text" id="sr_reply_text">
+</form>
+
+<!-- Reply modal -->
+<div id="replyModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/50 p-4">
+    <div class="w-full max-w-xl bg-white rounded-2xl shadow-xl border border-outline-variant/30">
+        <div class="p-5 border-b border-outline-variant/20 flex items-center justify-between">
+            <div>
+                <h3 class="text-lg font-bold text-on-surface">Email a reply</h3>
+                <p id="replyMeta" class="text-xs text-on-surface-variant mt-0.5"></p>
+            </div>
+            <button type="button" onclick="closeReplyModal()" class="w-8 h-8 rounded-lg hover:bg-surface flex items-center justify-center text-outline">
+                <span class="material-symbols-outlined text-[18px]">close</span>
+            </button>
+        </div>
+        <div class="p-5">
+            <div class="bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 mb-4">
+                <p class="text-[10px] font-bold uppercase tracking-widest text-blue-700 mb-1">Replying to</p>
+                <p id="replyTo" class="text-sm font-bold text-blue-800 break-all"></p>
+            </div>
+            <label for="replyText" class="block text-xs font-bold text-outline uppercase tracking-widest mb-2">Your reply</label>
+            <textarea id="replyText" rows="7" maxlength="5000" placeholder="Type your reply to the customer..."
+                class="w-full bg-surface border border-outline-variant/50 rounded-xl px-4 py-3 text-sm text-on-surface focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none resize-none"></textarea>
+            <p class="text-[11px] text-on-surface-variant mt-2">This will be sent from hipowerbc@gmail.com. The customer's address is taken from the support form.</p>
+        </div>
+        <div class="p-5 border-t border-outline-variant/20 flex justify-end gap-2">
+            <button type="button" onclick="closeReplyModal()" class="h-10 px-4 rounded-xl text-xs font-bold text-on-surface-variant hover:bg-surface">Cancel</button>
+            <button type="button" onclick="sendTicketReply()" class="h-10 px-5 rounded-xl bg-primary text-white text-xs font-bold hover:bg-primary-dark">Send Email</button>
+        </div>
+    </div>
+</div>
+
 <?php include __DIR__ . '/includes/admin_header.php'; ?>
 
 <main class="md:ml-[260px] p-4 md:p-8 min-h-screen">
@@ -133,6 +218,11 @@ try {
                 <p class="text-sm text-on-surface-variant mt-0.5">View and manage customer support requests and refund tickets.</p>
             </div>
         </div>
+    </div>
+
+    <div class="mb-6 p-4 bg-blue-50 border border-blue-200 rounded-2xl text-sm text-blue-800">
+        <span class="material-symbols-outlined text-[16px] align-text-bottom mr-1">mail</span>
+        Replies are emailed from <strong>hipowerbc@gmail.com</strong> to the address the customer entered on the support form. Older tickets without one fall back to the account email.
     </div>
 
     <?php if (!$table_ready): ?>
@@ -196,8 +286,11 @@ try {
                                 <p class="font-bold text-sm font-mono text-primary">#TKT-<?php echo str_pad($t['ticket_id'], 5, '0', STR_PAD_LEFT); ?></p>
                             </td>
                             <td class="py-4 px-6">
-                                <p class="font-bold text-sm text-on-surface"><?php echo htmlspecialchars($t['full_name'] ?? 'Guest'); ?></p>
-                                <p class="text-xs text-on-surface-variant"><?php echo htmlspecialchars($t['email'] ?? '—'); ?></p>
+                                <p class="font-bold text-sm text-on-surface"><?php echo htmlspecialchars($t['reply_name'] ?? $t['full_name'] ?? 'Guest'); ?></p>
+                                <p class="text-xs text-on-surface-variant break-all"><?php echo htmlspecialchars($t['reply_email'] ?? $t['email'] ?? '—'); ?></p>
+                                <?php if (!empty($t['contact_email']) && strcasecmp((string)$t['contact_email'], (string)($t['email'] ?? '')) !== 0): ?>
+                                    <p class="text-[10px] text-outline mt-0.5">Account: <?php echo htmlspecialchars($t['email'] ?? '—'); ?></p>
+                                <?php endif; ?>
                             </td>
                             <td class="py-4 px-6">
                                 <span class="badge bg-surface-container text-on-surface border border-outline-variant/40"><?php echo htmlspecialchars($t['category']); ?></span>
@@ -206,6 +299,9 @@ try {
                                 <p class="text-sm text-on-surface-variant line-clamp-2"><?php echo nl2br(htmlspecialchars($t['message'])); ?></p>
                                 <?php if (!empty($t['admin_notes'])): ?>
                                     <p class="text-xs text-outline mt-1"><span class="font-bold">Admin note:</span> <?php echo htmlspecialchars($t['admin_notes']); ?></p>
+                                <?php endif; ?>
+                                <?php if (!empty($t['reply_text'])): ?>
+                                    <p class="text-xs text-emerald-700 mt-1"><span class="font-bold">Emailed reply<?php echo !empty($t['replied_at']) ? ' (' . date('M d, Y H:i', strtotime($t['replied_at'])) . ')' : ''; ?>:</span> <?php echo nl2br(htmlspecialchars(mb_strimwidth($t['reply_text'], 0, 180, '...'))); ?></p>
                                 <?php endif; ?>
                             </td>
                             <td class="py-4 px-6">
@@ -219,7 +315,8 @@ try {
                                             <option value="<?php echo $st; ?>" <?php echo $t['status'] === $st ? 'selected' : ''; ?>><?php echo $st; ?></option>
                                         <?php endforeach; ?>
                                     </select>
-                                    <button type="button" class="h-9 px-3 rounded-xl text-xs font-bold text-primary hover:bg-primary/5 transition-all" onclick="updateSupportStatus(<?php echo (int)$t['ticket_id']; ?>, this)">Update</button>
+                                    <button type="button" class="h-9 px-3 rounded-xl text-xs font-bold text-primary hover:bg-primary/5 transition-all" onclick="openReplyModal(<?php echo (int)$t['ticket_id']; ?>, <?php echo htmlspecialchars(json_encode((string)($t['reply_email'] ?? $t['email'] ?? '')), ENT_QUOTES, 'UTF-8'); ?>, <?php echo htmlspecialchars(json_encode((string)($t['reply_name'] ?? $t['full_name'] ?? 'Customer')), ENT_QUOTES, 'UTF-8'); ?>)">Reply</button>
+                                    <button type="button" class="h-9 px-3 rounded-xl text-xs font-bold text-on-surface-variant hover:bg-surface transition-all" onclick="updateSupportStatus(<?php echo (int)$t['ticket_id']; ?>, this)">Update</button>
                                 </div>
                             </td>
                         </tr>
@@ -244,6 +341,45 @@ try {
         document.getElementById('sa_status').value = status;
         document.getElementById('sa_notes').value = notes;
         form.submit();
+    }
+
+    function openReplyModal(ticketId, email, name) {
+        const modal = document.getElementById('replyModal');
+        const meta = document.getElementById('replyMeta');
+        const to = document.getElementById('replyTo');
+        const text = document.getElementById('replyText');
+        if (!modal) return;
+        document.getElementById('sr_ticket_id').value = ticketId;
+        if (meta) meta.textContent = 'Ticket #TKT-' + String(ticketId).padStart(5, '0') + (name ? ' · ' + name : '');
+        if (to) to.textContent = email || '(no email on file)';
+        if (text) { text.value = ''; }
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        if (text) text.focus();
+    }
+
+    function closeReplyModal() {
+        const modal = document.getElementById('replyModal');
+        if (!modal) return;
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+    }
+
+    function sendTicketReply() {
+        const text = document.getElementById('replyText');
+        const reply = text ? text.value.trim() : '';
+        if (!reply) {
+            alert('Please type a reply before sending.');
+            return;
+        }
+        const to = document.getElementById('replyTo');
+        if (!to || !to.textContent || to.textContent === '(no email on file)') {
+            alert('This ticket has no email address. Update the customer account email and try again.');
+            return;
+        }
+        if (!confirm('Send this reply by email to ' + to.textContent + '?')) return;
+        document.getElementById('sr_reply_text').value = reply;
+        document.getElementById('supportReplyForm').submit();
     }
 </script>
 

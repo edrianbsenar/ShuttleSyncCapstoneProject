@@ -16,8 +16,10 @@ if (!defined('SESSION_INACTIVITY_SECONDS')) {
 }
 
 // Keep server-side session files alive long enough for "Remember Me" logins.
-if ((int) ini_get('session.gc_maxlifetime') < SESSION_REMEMBER_SECONDS) {
-    ini_set('session.gc_maxlifetime', SESSION_REMEMBER_SECONDS);
+// Only adjust this before the session starts; changing it on an active session
+// triggers a PHP warning (and has no effect for the current session).
+if (session_status() === PHP_SESSION_NONE && (int) ini_get('session.gc_maxlifetime') < SESSION_REMEMBER_SECONDS) {
+    ini_set('session.gc_maxlifetime', (string) SESSION_REMEMBER_SECONDS);
 }
 
 if (session_status() === PHP_SESSION_NONE) {

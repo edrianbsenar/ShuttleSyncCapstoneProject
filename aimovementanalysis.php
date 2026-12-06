@@ -486,82 +486,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             border-radius: 13px;
             overflow: hidden;
         }
-        .ai-scoretop {
-            display: grid;
-            grid-template-columns: 180px 1fr;
-            align-items: center;
-            padding: 22px 28px;
-            border-bottom: 1px solid #dfe9f5;
-            gap: 22px;
-        }
-        .ai-ring {
-            width: 130px;
-            height: 130px;
-            border-radius: 50%;
-            background: conic-gradient(#e4ebf3 0% 100%);
-            display: grid;
-            place-items: center;
-            text-align: center;
-            margin: auto;
-            color: #315675;
-            font-size: 11px;
-            position: relative;
-        }
-        .ai-ring::before {
-            content: '';
-            position: absolute;
-            inset: 10px;
-            background: #fff;
-            border-radius: 50%;
-        }
-        .ai-ring > div { position: relative; z-index: 1; }
-        .ai-ring strong {
-            font-size: 24px;
-            color: #ff5722;
-            display: block;
-            line-height: 1.1;
-        }
-        .ai-ring span {
-            font-size: 9px;
-            text-transform: uppercase;
-            letter-spacing: .08em;
-            font-weight: 800;
-            color: #6f84a0;
-        }
-        .ai-scoretop h2 {
-            font-size: 18px;
-            margin: 0 0 8px;
-            color: #122b43;
-            text-transform: uppercase;
-            letter-spacing: .02em;
-        }
-        .ai-scoretop p { margin: 0; color: #6f84a0; font-size: 13px; line-height: 1.6; }
-        .ai-scoretop p b { color: #ff5722; }
-        .ai-similarity {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin-top: 12px;
-            font-size: 11px;
-            color: #6f84a0;
-            flex-wrap: wrap;
-        }
-        .ai-simbar {
-            width: 120px;
-            height: 7px;
-            background: #e5ebf3;
-            border-radius: 10px;
-            overflow: hidden;
-        }
-        .ai-simbar span {
-            display: block;
-            height: 100%;
-            width: 0;
-            background: #ff5722;
-            border-radius: 10px;
-            transition: width .5s ease;
-        }
-        .ai-similarity b { color: #ff5722; font-size: 11px; }
         .ai-resultbottom {
             display: grid;
             grid-template-columns: 1.1fr 1fr;
@@ -735,9 +659,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             .ai-video { min-height: 260px; }
             .ai-tipitems { grid-template-columns: repeat(2, 1fr); }
             .ai-resultbottom { grid-template-columns: 1fr; }
-            .ai-scoretop { grid-template-columns: 120px 1fr; padding: 20px; }
-            .ai-ring { width: 100px; height: 100px; }
-            .ai-ring strong { font-size: 20px; }
         }
         @media (max-width: 600px) {
             .ai-page { padding: 84px 15px 30px; }
@@ -747,9 +668,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             .ai-uploadrow { gap: 12px; }
             .ai-video { min-height: 220px; }
             .ai-buttons { flex-direction: column; }
-            .ai-scoretop { grid-template-columns: 1fr; gap: 18px; text-align: center; }
-            .ai-scoretop p { margin: 0 auto; }
-            .ai-similarity { justify-content: center; }
             .ai-resultbottom { padding: 18px; }
             .ai-history-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
@@ -834,24 +752,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         </div>
 
         <section class="ai-results" aria-label="Analysis results">
-            <div class="ai-scoretop">
-                <div class="ai-ring" id="mainGauge">
-                    <div>
-                        <strong id="overallScore">--</strong>
-                        <span id="overallVerdict">Pending</span>
-                    </div>
-                </div>
-                <div>
-                    <h2>Performance Score</h2>
-                    <p>Your form will be scored against the movement you selected: <b id="refShotName">Jump Smash</b>.</p>
-                    <div class="ai-similarity">
-                        <span>Reference match</span>
-                        <div class="ai-simbar"><span id="similarityBar"></span></div>
-                        <b id="similarityScore">--%</b>
-                    </div>
-                </div>
-            </div>
-
             <div class="ai-resultbottom">
                 <div class="ai-metrics">
                     <h3>Kinematic Metrics</h3>
@@ -962,12 +862,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     const processingState = document.getElementById('processingState');
     const scanLine = document.getElementById('scanLine');
 
-    const overallScore = document.getElementById('overallScore');
-    const overallVerdict = document.getElementById('overallVerdict');
     const aiFeedbackText = document.getElementById('aiFeedbackText');
-    const mainGauge = document.getElementById('mainGauge');
     const refShotLabel = document.getElementById('refShotLabel');
-    const refShotName = document.getElementById('refShotName');
     const filenameEl = document.getElementById('filename');
     const aiBadge = document.getElementById('aiBadge');
 
@@ -1146,7 +1042,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         drawReferenceSkeleton(shot);
         const labels = {"Smash":"Jump Smash","Serve":"Short / Flick Serve","Cross Drop":"Cross Court Drop","Net Play":"Net Kill / Spin","General Play":"General Footwork Base"};
         if (refShotLabel) refShotLabel.textContent = 'Ideal: ' + (labels[shot] || shot);
-        if (refShotName) refShotName.textContent = labels[shot] || shot;
     }
     shotSelection.addEventListener('change', updateRefSkeleton);
     updateRefSkeleton();
@@ -1312,13 +1207,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             scanLine.classList.add('hidden');
 
             if (data.success) {
-                const acc = data.data.accuracy;
-                overallScore.textContent = acc;
-                overallVerdict.textContent = data.data.verdict;
-
-                const color = acc > 75 ? '#16a34a' : (acc > 50 ? '#d97706' : '#dc2626');
-                mainGauge.style.background = `conic-gradient(${color} 0% ${acc}%, #e5eeff ${acc}% 100%)`;
-
                 // Show detected shot type
                 const detectedType = data.data.detected_shot_type || data.data.stroke_type;
                 const detConf = data.data.detection_confidence || 0;
@@ -1326,13 +1214,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
                 // The dropdown is left as the user set it - the selected movement is what was scored.
                 const isUserPicked = (data.data.shot_type_source || 'user') === 'user';
-
-                // Similarity score
-                const sim = data.data.similarity_score || 0;
-                const simBar = document.getElementById('similarityBar');
-                const simScore = document.getElementById('similarityScore');
-                if (simBar) simBar.style.width = sim + '%';
-                if (simScore) simScore.textContent = sim + '%';
 
                 // Real sub-scores from AI engine
                 const subs = data.data.sub_scores || {};

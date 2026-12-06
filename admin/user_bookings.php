@@ -15,6 +15,7 @@ if ($_SESSION['role'] !== 'Admin' && $_SESSION['role'] !== 'Head Manager') {
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
 require_once __DIR__ . '/../includes/notification_helper.php';
+require_once __DIR__ . '/../includes/mail_helper.php';
 
 $admin_name = $_SESSION['full_name'];
 $admin_role = $_SESSION['role'];
@@ -77,8 +78,21 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
                 } catch (Exception $e) {
                     error_log("Notification failed: " . $e->getMessage());
                 }
-                
-                $success_message = "Booking successfully marked as Paid/Confirmed.";
+
+                // Email the player only on a genuine acceptance transition.
+                if (!in_array((string)$old_status, ['Confirmed', 'Paid', 'Completed'], true)) {
+                    try {
+                        if (hp_mail_booking_confirmed($pdo, $booking_id)) {
+                            $success_message = "Booking confirmed. Confirmation email sent.";
+                        }
+                    } catch (Throwable $e) {
+                        error_log('Booking confirmation email failed: ' . $e->getMessage());
+                    }
+                }
+
+                if ($success_message === '') {
+                    $success_message = "Booking successfully marked as Paid/Confirmed.";
+                }
             } else {
                 throw new Exception("Invalid status.");
             }

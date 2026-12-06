@@ -5,6 +5,7 @@ require_once __DIR__ . '/includes/database_connect.php';
 require_once __DIR__ . '/includes/csrf_helper.php';
 require_once __DIR__ . '/includes/bank_details.php';
 require_once __DIR__ . '/includes/inventory_helper.php';
+require_once __DIR__ . '/includes/mail_helper.php';
 
 Config::load();
 
@@ -17,6 +18,9 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {
 }
 
 $user_id = $_SESSION['user_id'];
+
+// Optional confirmation email on bookings (safe on older databases).
+hp_ensure_booking_notification_email($pdo);
 
 // No pending checkout -> nothing to complete.
 $pending = $_SESSION['pending_checkout'] ?? null;
@@ -68,7 +72,7 @@ if ($has_shop && !empty($cart_ids)) {
 $booking_lines = [];
 if ($has_bookings && !empty($booking_ids)) {
     $place = implode(',', array_fill(0, count($booking_ids), '?'));
-    $book_sql = "SELECT b.booking_id, b.booking_reference, b.booking_date, b.start_time, b.end_time, b.total_price, c.name AS court_name
+    $book_sql = "SELECT b.booking_id, b.booking_reference, b.booking_date, b.start_time, b.end_time, b.total_price, b.notification_email, c.name AS court_name
                            FROM Bookings b JOIN Courts c ON b.court_id = c.court_id
                            WHERE b.user_id = ? AND b.status = 'In Cart'";
     if ($has_created_col) { $book_sql .= " AND b.created_at >= (NOW() - INTERVAL 5 MINUTE)"; }
@@ -86,6 +90,7 @@ if ($has_bookings && !empty($booking_ids)) {
             'start_time'     => $r['start_time'],
             'end_time'       => $r['end_time'],
             'amount'         => round((float)$r['total_price'], 2),
+            'notification_email' => (string)($r['notification_email'] ?? ''),
         ];
     }
 }
@@ -93,6 +98,32 @@ if ($has_bookings && !empty($booking_ids)) {
 if ($has_shop && empty($shop_lines)) { invalidate_checkout($pdo); }
 if ($has_bookings && empty($booking_lines)) { invalidate_checkout($pdo); }
 if (empty($shop_lines) && empty($booking_lines)) { invalidate_checkout($pdo); }
+
+// ==========================================
+// OPTIONAL CONFIRMATION EMAIL
+// ==========================================
+$account_email = '';
+try {
+    $email_stmt = $pdo->prepare("SELECT email FROM Users WHERE user_id = ? LIMIT 1");
+    $email_stmt->execute([$user_id]);
+    $account_email = (string)($email_stmt->fetchColumn() ?? '');
+} catch (Exception $e) { /* keep blank */ }
+
+$notification_email = $_SESSION['pending_checkout']['notification_email'] ?? null;
+if ($notification_email === null) {
+    foreach ($booking_lines as $line) {
+        if (!empty($line['notification_email'])) {
+            $notification_email = $line['notification_email'];
+            break;
+        }
+    }
+}
+if ($notification_email === null || $notification_email === '') {
+    $notification_email = $account_email;
+}
+if (!filter_var($notification_email, FILTER_VALIDATE_EMAIL)) {
+    $notification_email = $account_email;
+}
 
 // ==========================================
 // TOTALS (this panel's checkout only)
@@ -137,6 +168,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($post_action === 'step1') {
         $notes = mb_substr(trim($_POST['notes'] ?? ''), 0, 500);
+
+        // Optional confirmation email. Blank or the account email clears the
+        // override so the account email is used for the acceptance email.
+        $posted_email = trim((string)($_POST['notification_email'] ?? ''));
+        if ($posted_email !== '' && !filter_var($posted_email, FILTER_VALIDATE_EMAIL)) {
+            $errors[] = "Enter a valid email address for the confirmation email, or leave it blank.";
+        } else {
+            $stored_email = ($posted_email !== '' && strcasecmp($posted_email, $account_email) !== 0) ? $posted_email : '';
+            $_SESSION['pending_checkout']['notification_email'] = $stored_email;
+            $notification_email = $stored_email !== '' ? $stored_email : $account_email;
+            foreach ($booking_lines as $line) {
+                hp_save_booking_notification_email($pdo, (int)$line['booking_id'], $user_id, $stored_email);
+            }
+        }
 
         if ($has_bookings && empty($_POST['confirm_schedule'])) {
             $errors[] = "Please verify your court schedule to continue.";
@@ -235,6 +280,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($post_action === 'submit_payment') {
         if (!$has_bookings) {
             $errors[] = "There is no court booking to pay online. Shop orders are paid at the counter.";
+        }
+
+        // Carry the optional email through to the bookings even if step 1 was
+        // skipped by a direct POST.
+        if (array_key_exists('notification_email', $_POST)) {
+            $posted_email = trim((string)$_POST['notification_email']);
+            if ($posted_email !== '' && !filter_var($posted_email, FILTER_VALIDATE_EMAIL)) {
+                $errors[] = "Enter a valid email address for the confirmation email, or leave it blank.";
+            } else {
+                $stored_email = ($posted_email !== '' && strcasecmp($posted_email, $account_email) !== 0) ? $posted_email : '';
+                $_SESSION['pending_checkout']['notification_email'] = $stored_email;
+                foreach ($booking_lines as $line) {
+                    hp_save_booking_notification_email($pdo, (int)$line['booking_id'], $user_id, $stored_email);
+                }
+            }
         }
 
         // ---- Validate receipt upload ----
@@ -600,6 +660,23 @@ $step = $success ? 'done' : $step;
                     </section>
                     <?php endif; ?>
 
+                    <?php if ($has_bookings): ?>
+                    <section class="card card-pad" style="background:#f5f8ff;border-color:#cbd7ff;">
+                        <h2 class="card-heading"><span class="heading-symbol material-symbols-outlined text-[18px]">mail</span> Confirmation Email <span class="optional">(optional)</span></h2>
+                        <p style="font-size:11px;line-height:1.7;color:#334155;margin:0 0 12px;">
+                            You must use a <strong>working email address</strong> to receive an email once your booking is accepted. We will use your account email by default. If your account email is not working, enter a different working email below.
+                        </p>
+                        <label for="notificationEmail" class="schedule-label">Alternate email (optional)</label>
+                        <input id="notificationEmail" name="notification_email" type="email" autocomplete="email" maxlength="255"
+                               value="<?php echo htmlspecialchars($notification_email); ?>"
+                               placeholder="<?php echo $account_email !== '' ? htmlspecialchars($account_email) : 'you@example.com'; ?>"
+                               style="width:100%;background:#fff;border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:12px;outline:none;">
+                        <p style="font-size:10px;line-height:1.6;color:#475569;margin:8px 0 0;">
+                            Leave blank to use your account email: <?php echo $account_email !== '' ? htmlspecialchars($account_email) : '(no email on file)'; ?>
+                        </p>
+                    </section>
+                    <?php endif; ?>
+
                     <section class="card card-pad">
                         <div class="notes-heading">
                             <h2 class="card-heading" style="margin-bottom:13px;"><span class="heading-symbol">☰</span> Order Notes <span class="optional">(optional)</span></h2>
@@ -638,6 +715,9 @@ $step = $success ? 'done' : $step;
     <?php elseif ($step === 'step2'): ?>
         <form method="POST" action="/checkout" enctype="multipart/form-data">
             <?php echo get_csrf_input(); ?>
+            <?php if ($has_bookings): ?>
+            <input type="hidden" name="notification_email" value="<?php echo htmlspecialchars($notification_email); ?>">
+            <?php endif; ?>
 
             <div class="checkout-grid">
                 <div class="left-column">
@@ -654,6 +734,10 @@ $step = $success ? 'done' : $step;
                     </section>
 
                     <?php if ($has_bookings): ?>
+                    <p style="font-size:10px;line-height:1.6;color:#475569;background:#f5f8ff;border:1px solid #cbd7ff;border-radius:9px;padding:10px 12px;margin:0 0 14px;">
+                        <span class="material-symbols-outlined text-[14px]" style="vertical-align:-2px;">mail</span>
+                        A confirmation email will be sent to <strong><?php echo htmlspecialchars($notification_email !== '' ? $notification_email : $account_email); ?></strong> once your booking is accepted. Use a working email — you can change it by going back to step 1.
+                    </p>
                     <section>
                         <h2 class="section-title"><span class="section-icon material-symbols-outlined text-[18px]">qr_code_2</span> Pay via GCash or Maya</h2>
                         <div class="bank-grid">

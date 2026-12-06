@@ -3,6 +3,7 @@ require_once __DIR__ . '/includes/session_boot.php';
 require_once __DIR__ . '/includes/config.php';
 require_once __DIR__ . '/includes/database_connect.php';
 require_once __DIR__ . '/includes/csrf_helper.php';
+require_once __DIR__ . '/includes/mail_helper.php';
 
 Config::load();
 
@@ -27,6 +28,39 @@ $stmt->execute([$booking_id, $user_id]);
 $booking = $stmt->fetch();
 
 if (!$booking) { header("Location: courtbooking.php"); exit; }
+
+// Optional confirmation-email field (safe on older databases).
+hp_ensure_booking_notification_email($pdo);
+
+// Handle saving the optional email before a payment method is used.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_notification_email') {
+    verify_csrf_token();
+    header('Content-Type: application/json');
+    $email = trim((string)($_POST['notification_email'] ?? ''));
+    if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        echo json_encode(['ok' => false, 'error' => 'Enter a valid email address, or leave the field blank.']);
+        exit;
+    }
+    if (hp_save_booking_notification_email($pdo, $booking_id, $user_id, $email)) {
+        echo json_encode(['ok' => true, 'email' => $email]);
+    } else {
+        echo json_encode(['ok' => false, 'error' => 'Could not save the email. Please try again.']);
+    }
+    exit;
+}
+
+// Default to the account email, overridden by the optional field if set.
+$account_email = '';
+try {
+    $email_stmt = $pdo->prepare("SELECT email FROM Users WHERE user_id = ? LIMIT 1");
+    $email_stmt->execute([$user_id]);
+    $account_email = (string)($email_stmt->fetchColumn() ?? '');
+} catch (Exception $e) { /* keep blank */ }
+$notification_email = (string)($booking['notification_email'] ?? $account_email);
+if ($notification_email === '' || !filter_var($notification_email, FILTER_VALIDATE_EMAIL)) {
+    $notification_email = $account_email;
+}
+
 // Prevent payment for past dates
 if ($booking['booking_date'] < date('Y-m-d')) {
     header("Location: courtbooking.php");
@@ -52,7 +86,12 @@ $is_within_24h = $hours_until < 24;
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'pay_cash') {
     verify_csrf_token();
     $is_ajax = !empty($_SERVER['HTTP_X_REQUESTED_WITH']) || stripos($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json') !== false;
-    
+
+    // Save the optional email even if the Save button was not clicked.
+    if (array_key_exists('notification_email', $_POST)) {
+        hp_save_booking_notification_email($pdo, $booking_id, $user_id, (string)$_POST['notification_email']);
+    }
+
     try {
         // Re-check 24-hour rule server-side
         if ($is_within_24h) {
@@ -229,6 +268,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                         <span class="text-base font-bold text-on-surface">Total Due</span>
                         <span class="text-3xl font-bold text-primary">₱<?php echo number_format($grand_total, 2); ?></span>
                     </div>
+                </div>
+
+                <!-- Confirmation email -->
+                <div class="mb-8 bg-blue-50 border border-blue-200 rounded-2xl p-4">
+                    <p class="text-[10px] text-blue-700 font-bold uppercase tracking-widest mb-1 flex items-center gap-1">
+                        <span class="material-symbols-outlined text-[14px]">mail</span> Booking Confirmation Email
+                    </p>
+                    <p class="text-xs text-blue-700 leading-relaxed mb-3">
+                        You must use a <strong>working email address</strong> to receive the confirmation email once your booking is accepted. We will use your account email by default. If your account email is not working, enter a different working email below.
+                    </p>
+                    <label for="notificationEmail" class="block text-[10px] font-bold uppercase tracking-widest text-on-surface-variant mb-1.5">Alternate email (optional)</label>
+                    <div class="flex gap-2">
+                        <input id="notificationEmail" type="email" autocomplete="email" maxlength="255"
+                               value="<?php echo htmlspecialchars($notification_email); ?>"
+                               placeholder="<?php echo $notification_email !== '' ? htmlspecialchars($notification_email) : 'you@example.com'; ?>"
+                               class="flex-1 min-w-0 px-3 py-2.5 rounded-xl border border-outline-variant/50 bg-white text-sm text-on-surface focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary">
+                        <button type="button" onclick="saveNotificationEmail()" class="px-4 py-2.5 rounded-xl bg-primary text-white text-xs font-bold hover:bg-primary-dark transition-all">
+                            Save
+                        </button>
+                    </div>
+                    <p id="emailSaveStatus" class="text-[11px] mt-2 text-on-surface-variant/60">
+                        Leave blank to use your account email: <?php echo $account_email !== '' ? htmlspecialchars($account_email) : '(no email on file)'; ?>
+                    </p>
                 </div>
 
                 <!-- PayPal -->
@@ -453,6 +515,39 @@ const bookingId = <?php echo $booking_id; ?>;
 const grandTotal = '<?php echo number_format($grand_total, 2, '.', ''); ?>';
 
 // ==========================================
+// OPTIONAL CONFIRMATION EMAIL
+// ==========================================
+function notificationEmailValue() {
+    const input = document.getElementById('notificationEmail');
+    return input ? input.value.trim() : '';
+}
+
+function notificationEmailParam() {
+    return '&notification_email=' + encodeURIComponent(notificationEmailValue());
+}
+
+function saveNotificationEmail() {
+    const status = document.getElementById('emailSaveStatus');
+    fetch('/book_and_pay.php?id=' + bookingId, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
+        body: 'action=save_notification_email&csrf_token=<?php echo urlencode($_SESSION['csrf_token'] ?? ''); ?>' + notificationEmailParam()
+    }).then(r => r.json()).then(data => {
+        if (status) {
+            status.textContent = data.ok
+                ? (data.email ? 'Saved. Confirmation email will be sent to ' + data.email : 'Saved. Your account email will be used.')
+                : (data.error || 'Could not save the email.');
+            status.className = 'text-[11px] mt-2 ' + (data.ok ? 'text-green-600' : 'text-accent');
+        }
+    }).catch(() => {
+        if (status) {
+            status.textContent = 'Could not save the email. Please try again.';
+            status.className = 'text-[11px] mt-2 text-accent';
+        }
+    });
+}
+
+// ==========================================
 // PAYPAL
 // ==========================================
 const PayPalClientId = '<?php echo htmlspecialchars(Config::get("PAYPAL_CLIENT_ID")); ?>';
@@ -476,7 +571,7 @@ function initPayPalButtons() {
             return fetch('/payment/booking_handler.php?action=create_paypal_order', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: 'booking_id=' + bookingId
+                body: 'booking_id=' + bookingId + notificationEmailParam()
             }).then(r => r.json()).then(d => {
                 if (d.error) throw new Error(d.error);
                 paypalOrderId = d.order_id;
@@ -487,7 +582,7 @@ function initPayPalButtons() {
             return fetch('/payment/booking_handler.php?action=capture_paypal_order', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: 'order_id=' + encodeURIComponent(paypalOrderId) + '&booking_id=' + encodeURIComponent(bookingId)
+                body: 'order_id=' + encodeURIComponent(paypalOrderId) + '&booking_id=' + encodeURIComponent(bookingId) + notificationEmailParam()
             }).then(r => r.json()).then(d => {
                 if (d.error) throw new Error(d.error);
                 window.location.href = '/courtbooking?payment=success';
@@ -514,7 +609,7 @@ function initPayMongo(method) {
     fetch('/payment/booking_handler.php?action=create_paymongo_session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'payment_method=' + method + '&booking_id=' + bookingId
+        body: 'payment_method=' + method + '&booking_id=' + bookingId + notificationEmailParam()
     }).then(r => r.json()).then(data => {
         if (data.error) throw new Error(data.error);
         const w = 500, h = 700, l = (screen.width-w)/2, t = (screen.height-h)/2;
@@ -588,7 +683,7 @@ function confirmCashPayment() {
     fetch('/book_and_pay.php?id=' + bookingId, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest' },
-        body: 'action=pay_cash&csrf_token=<?php echo urlencode($_SESSION['csrf_token']); ?>'
+        body: 'action=pay_cash&csrf_token=<?php echo urlencode($_SESSION['csrf_token']); ?>' + notificationEmailParam()
     }).then(r => r.json()).then(data => {
         if (data.success) {
             openReceiptModal();

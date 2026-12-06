@@ -7,6 +7,7 @@ use PHPMailer\PHPMailer\Exception;
 
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/turnstile.php';
 
 $error_message = '';
 $success_message = '';
@@ -15,29 +16,12 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     verify_csrf_token();
     $email = trim($_POST['email']);
 
-    $turnstile_response = $_POST['cf-turnstile-response'] ?? '';
-    $turnstile_secret = '0x4AAAAAADg0SSk0Zg_IMnr63V8nxL8AMMk';
-
-    $ch = curl_init('https://challenges.cloudflare.com/turnstile/v0/siteverify');
-    curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => [
-            'secret'   => $turnstile_secret,
-            'response' => $turnstile_response,
-            'remoteip' => $_SERVER['REMOTE_ADDR']
-        ]
-    ]);
-    $captcha_result = json_decode(curl_exec($ch), true);
-    curl_close($ch);
+    $captcha = hp_turnstile_verify($_POST['cf-turnstile-response'] ?? '', $_SERVER['REMOTE_ADDR'] ?? null);
 
     if (empty($email)) {
         $error_message = "Please enter your email address.";
-    } elseif (empty($turnstile_response)) {
-        $error_message = "Turnstile token is empty. The widget did not load properly on the page.";
-    } elseif (!$captcha_result['success']) {
-        $cf_error = isset($captcha_result['error-codes']) ? implode(', ', $captcha_result['error-codes']) : 'Unknown Cloudflare Error';
-        $error_message = "Turnstile Error: " . $cf_error;
+    } elseif (!$captcha['ok']) {
+        $error_message = $captcha['error'];
     } else {
         $stmt = $pdo->prepare("SELECT user_id, full_name FROM Users WHERE email = :email LIMIT 1");
         $stmt->execute(['email' => $email]);
@@ -105,7 +89,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-    <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+    <?php echo hp_turnstile_script(); ?>
     <script>
         tailwind.config = {
             theme: {
@@ -235,7 +219,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                 </div>
 
                 <div class="flex justify-center py-1 anim-slide-up anim-slide-up-3">
-                    <div class="cf-turnstile" data-sitekey="0x4AAAAAADg0SdY7FAjShZ-i" data-theme="light"></div>
+                    <?php echo hp_turnstile_widget('light'); ?>
                 </div>
 
                 <button class="btn-primary w-full h-12 rounded-xl text-white text-sm font-bold tracking-wide flex items-center justify-center gap-2 anim-slide-up anim-slide-up-4" type="submit">

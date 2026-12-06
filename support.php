@@ -2,10 +2,32 @@
 require_once __DIR__ . '/includes/session_boot.php';
 require_once __DIR__ . '/includes/database_connect.php';
 require_once __DIR__ . '/includes/csrf_helper.php';
+require_once __DIR__ . '/includes/mail_helper.php';
 
 $is_logged_in = isset($_SESSION['logged_in']) && $_SESSION['logged_in'] === true;
 $user_id = $is_logged_in ? $_SESSION['user_id'] : null;
 $full_name = $is_logged_in ? $_SESSION['full_name'] : 'Guest';
+$account_email = '';
+
+try {
+    hp_ensure_support_ticket_contact_schema($pdo);
+} catch (Throwable $e) {
+    error_log('Support page: could not prepare ticket schema: ' . $e->getMessage());
+}
+
+if ($is_logged_in) {
+    try {
+        $acct = $pdo->prepare("SELECT full_name, email FROM Users WHERE user_id = ? LIMIT 1");
+        $acct->execute([$user_id]);
+        $acct_row = $acct->fetch();
+        if ($acct_row) {
+            $full_name = (string)($acct_row['full_name'] ?? $full_name);
+            $account_email = (string)($acct_row['email'] ?? '');
+        }
+    } catch (Throwable $e) {
+        error_log('Support page: could not load account email: ' . $e->getMessage());
+    }
+}
 
 $cart_count = 0;
 if ($is_logged_in) {
@@ -44,9 +66,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'submi
         $support_error = 'Please choose a valid subject.';
     } else {
         try {
-            $ins = $pdo->prepare("INSERT INTO Support_Tickets (user_id, subject, category, message, status) VALUES (?, ?, ?, ?, 'Open')");
-            $ins->execute([$user_id ?? 0, $c_subj, $c_subj, $c_msg]);
+            $ins = $pdo->prepare("
+                INSERT INTO Support_Tickets
+                    (user_id, contact_name, contact_email, subject, category, message, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'Open')
+            ");
+            $ins->execute([$user_id ?? 0, $c_name, $c_email, $c_subj, $c_subj, $c_msg]);
+            $ticket_id = (int)$pdo->lastInsertId();
             $support_success = true;
+
+            // Non-fatal: the ticket is saved even if SMTP is temporarily down.
+            try {
+                hp_mail_support_ticket_received($c_email, $c_name, $ticket_id, ucfirst($c_subj));
+            } catch (Throwable $e) {
+                error_log('Support acknowledgement failed: ' . $e->getMessage());
+            }
         } catch (PDOException $e) {
             $support_error = 'We could not send your message right now. Please try again later.';
         }
@@ -55,7 +89,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'submi
 
 if ($support_success) {
     header('Content-Type: application/json');
-    echo json_encode(['ok' => true]);
+    echo json_encode([
+        'ok' => true,
+        'message' => 'Message sent! Our reply will be emailed to ' . $c_email . '.',
+    ]);
     exit;
 }
 if ($support_error !== '') {
@@ -117,7 +154,8 @@ if ($support_error !== '') {
             <!-- Contact Form -->
             <div class="bg-surface-container-lowest rounded-2xl p-6 md:p-8 border border-outline-variant/40">
                 <h2 class="text-xl font-bold text-on-surface mb-1">Send a Message</h2>
-                <p class="text-sm text-on-surface-variant mb-6">We'll get back to you within 24 hours.</p>
+                <p class="text-sm text-on-surface-variant mb-2">We'll get back to you within 24 hours.</p>
+                <p class="text-xs text-primary font-semibold mb-6">Use a working email address below — our reply will be sent to it.</p>
 
                 <form id="contactForm" class="space-y-4" action="/support" method="POST">
                     <?php echo get_csrf_input(); ?>
@@ -126,12 +164,15 @@ if ($support_error !== '') {
                     <div>
                         <label class="text-xs font-bold text-outline uppercase tracking-widest mb-1.5 block">Full Name</label>
                         <input type="text" name="name" required placeholder="Juan Dela Cruz"
+                            value="<?php echo htmlspecialchars($full_name !== 'Guest' ? $full_name : '', ENT_QUOTES, 'UTF-8'); ?>"
                             class="w-full bg-surface border border-outline-variant/50 rounded-xl px-4 py-3 text-sm text-on-surface placeholder-outline focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none transition-all">
                     </div>
                     <div>
-                        <label class="text-xs font-bold text-outline uppercase tracking-widest mb-1.5 block">Email</label>
+                        <label class="text-xs font-bold text-outline uppercase tracking-widest mb-1.5 block">Email for replies</label>
                         <input type="email" name="email" required placeholder="you@example.com"
+                            value="<?php echo htmlspecialchars($account_email, ENT_QUOTES, 'UTF-8'); ?>"
                             class="w-full bg-surface border border-outline-variant/50 rounded-xl px-4 py-3 text-sm text-on-surface placeholder-outline focus:border-primary focus:ring-2 focus:ring-primary/20 outline-none transition-all">
+                        <p class="text-[11px] text-on-surface-variant mt-1.5">Admin replies are emailed here. You can change it for this ticket.</p>
                     </div>
                     <div>
                         <label class="text-xs font-bold text-outline uppercase tracking-widest mb-1.5 block">Subject</label>
@@ -170,7 +211,7 @@ if ($support_error !== '') {
                             </div>
                             <div>
                                 <p class="text-sm font-bold text-on-surface">Email</p>
-                                <a href="mailto:info@hipowerbc.xyz" class="text-sm text-primary hover:underline">info@hipowerbc.xyz</a>
+                                <a href="mailto:hipowerbc@gmail.com" class="text-sm text-primary hover:underline">hipowerbc@gmail.com</a>
                             </div>
                         </div>
                         <div class="flex items-start gap-3">
@@ -198,7 +239,7 @@ if ($support_error !== '') {
                     <h3 class="text-base font-bold text-on-surface mb-3">Quick Response</h3>
                     <p class="text-sm text-on-surface-variant leading-relaxed">
                         For urgent booking or payment issues, email us directly at
-                        <a href="mailto:support@hipowerbc.xyz" class="text-primary font-semibold hover:underline">support@hipowerbc.xyz</a>
+                        <a href="mailto:hipowerbc@gmail.com" class="text-primary font-semibold hover:underline">hipowerbc@gmail.com</a>
                         with your booking reference number for faster assistance.
                     </p>
                 </div>
@@ -227,7 +268,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        Go to <a href="courtbooking" class="text-primary font-semibold hover:underline">Book a Court</a>, select your preferred date and time slot, then proceed to payment. You'll receive instant confirmation via the dashboard. Pending Payment slots are held temporarily but will be released if not paid.
+                        Go to <a href="courtbooking" class="text-primary font-semibold hover:underline">Book a Court</a>, select your preferred date and time slot, then proceed to checkout. Pay by scanning our official <strong>GCash or Maya QR code</strong> and upload the payment receipt. The booking stays as <strong>Pending Payment</strong> until an admin verifies it. Unpaid In Cart holds are released after 5 minutes.
                     </div>
                 </details>
 
@@ -237,7 +278,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        Yes. Go to your <a href="playerdashboard" class="text-primary font-semibold hover:underline">Dashboard</a> &rarr; My Bookings tab. Court bookings may only be cancelled at least <strong>24 hours before</strong> the scheduled start time; the Cancel button is locked within 24 hours of the slot. After cancelling, you can request a refund from the same dashboard within <strong>24 hours</strong>. Approved and verified requests receive a <strong>100% full refund</strong> of the amount paid, subject to admin review and payment verification.
+                        Yes. Go to your <a href="playerdashboard" class="text-primary font-semibold hover:underline">Dashboard</a> &rarr; My Bookings tab. Court bookings may only be cancelled at least <strong>24 hours before</strong> the scheduled start time; the Cancel button is locked within 24 hours of the slot. Approved bookings show <strong>Request a Refund</strong> directly — you do not need to cancel first. Refunds require proof of payment, and approved and verified requests receive a <strong>100% full refund</strong> after admin review.
                     </div>
                 </details>
 
@@ -247,7 +288,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        Pending Payment slots remain available for others until you complete payment or cancel. The slot is not reserved until payment is confirmed. Other users can book the same time slot.
+                        An unpaid <strong>In Cart</strong> hold is released after 5 minutes and the slot becomes available again. Once you upload your GCash/Maya QR receipt, the booking becomes <strong>Pending Payment</strong> and stays held while the admin verifies it.
                     </div>
                 </details>
 
@@ -260,7 +301,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        We accept <strong>GCash</strong> (via PayMongo), <strong>PayPal</strong>, and <strong>Pay at Counter</strong> (cash). Court bookings can be paid online via GCash/PayPal or at the counter. <strong>Shop purchases are paid at the counter only</strong> (cash on pickup).
+                        Court bookings are paid by scanning our official <strong>GCash</strong> or <strong>Maya</strong> QR code and uploading the receipt. <strong>Shop purchases are paid in cash at the counter</strong> on pickup. We do <strong>not</strong> accept PayPal or PayMongo, and we do not process card payments.
                     </div>
                 </details>
 
@@ -270,7 +311,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        Yes. All online payments are processed through PayMongo (GCash) and PayPal — PCI-compliant payment gateways. HI-POWER never stores your card or account credentials. Pay at Counter transactions are recorded manually upon verification.
+                        Yes. QR payments are made to our official GCash/Maya account and the receipt is verified manually by our staff. HI-POWER never stores your card or account credentials, and we will never ask for your password or OTP. We do not use PayPal or PayMongo. Counter cash payments are also recorded and verified manually.
                     </div>
                 </details>
 
@@ -280,7 +321,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        After cancelling a booking at least 24 hours before its start, a <strong>Request a Refund</strong> button becomes available for <strong>24 hours</strong>. Submit it from Dashboard &rarr; My Bookings or the Refund Request page. Approved and verified requests qualify for a <strong>100% full refund</strong> of the amount paid; payment verification and reimbursement are handled manually by the admin.
+                        Approved court bookings (<strong>Confirmed</strong>, <strong>Paid</strong>, or <strong>Completed</strong>) show <strong>Request a Refund</strong> directly in Dashboard &rarr; My Bookings — you do not need to cancel first. Confirmed shop orders can also request a refund. Submit proof of payment; approved and verified requests receive a <strong>100% full refund</strong>, handled manually by the admin.
                     </div>
                 </details>
 
@@ -369,7 +410,7 @@ if ($support_error !== '') {
                         <span class="material-symbols-outlined text-outline text-[18px] faq-arrow shrink-0">expand_more</span>
                     </summary>
                     <div class="px-5 pb-4 text-sm text-on-surface-variant leading-relaxed">
-                        Items may be returned within 7 days of purchase if unused and in original packaging. Contact <a href="mailto:support@hipowerbc.xyz" class="text-primary font-semibold hover:underline">support@hipowerbc.xyz</a> with your order details to initiate a return.
+                        Items may be returned within 7 days of purchase if unused and in original packaging. Contact <a href="mailto:hipowerbc@gmail.com" class="text-primary font-semibold hover:underline">hipowerbc@gmail.com</a> with your order details to initiate a return.
                     </div>
                 </details>
             </div>
@@ -402,8 +443,8 @@ if ($support_error !== '') {
                     <section>
                         <h3 class="text-base font-bold text-on-surface mb-2">4. Court Bookings</h3>
                         <ul class="list-disc ml-5 space-y-1">
-                            <li>Court reservations are subject to availability and are not confirmed until payment is processed.</li>
-                            <li>Pending Payment slots are not reserved and may be booked by other users at any time.</li>
+                            <li>Court reservations are subject to availability and are not confirmed until a GCash/Maya QR receipt is verified by an admin.</li>
+                            <li>After a QR receipt is submitted, the slot is held as Pending Payment during verification. Unpaid In Cart holds expire after 5 minutes.</li>
                             <li>Cancellations must be made at least 24 hours before the scheduled start time. Within 24 hours of the slot, cancellation is not permitted.</li>
                             <li>Repeated no-shows may result in account restrictions.</li>
                         </ul>
@@ -412,10 +453,10 @@ if ($support_error !== '') {
                     <section>
                         <h3 class="text-base font-bold text-on-surface mb-2">5. Payments</h3>
                         <ul class="list-disc ml-5 space-y-1">
-                            <li>All payments are processed through third-party gateways (PayMongo for GCash, PayPal). We do not store payment credentials.</li>
-                            <li>Prices are in Philippine Pesos (PHP) unless otherwise stated.</li>
-                            <li>Pay at Counter transactions must be completed within 30 minutes of booking or the reservation may be released.</li>
-                            <li>Court bookings may only be cancelled at least 24 hours before the scheduled start. Refund requests must be submitted within 24 hours of cancelling; approved and verified requests receive a 100% full refund. Shop orders may only be cancelled while Pending.</li>
+                            <li>Court bookings are paid by GCash or Maya QR transfer and verified manually from the uploaded receipt. Shop purchases are paid in cash at the counter. We do not use PayPal or PayMongo, and we do not store payment credentials.</li>
+                            <li>Prices are in Philippine Pesos (PHP) unless otherwise stated. No tax is added.</li>
+                            <li>Unpaid In Cart holds expire after 5 minutes. Once a QR receipt is submitted, the slot stays held as Pending Payment until an admin verifies it.</li>
+                            <li>Court bookings may only be cancelled at least 24 hours before the scheduled start. Refund requests are available on approved bookings and confirmed shop orders, require proof of payment, and approved and verified requests receive a 100% full refund. Shop orders may only be cancelled while Pending.</li>
                         </ul>
                     </section>
 
@@ -460,7 +501,7 @@ if ($support_error !== '') {
 
                     <section>
                         <h3 class="text-base font-bold text-on-surface mb-2">12. Contact</h3>
-                        <p>For questions about these Terms, contact us at <a href="mailto:legal@hipowerbc.xyz" class="text-primary font-semibold hover:underline">legal@hipowerbc.xyz</a>.</p>
+                        <p>For questions about these Terms, contact us at <a href="mailto:hipowerbc@gmail.com" class="text-primary font-semibold hover:underline">hipowerbc@gmail.com</a>.</p>
                     </section>
                 </div>
             </div>
@@ -491,7 +532,7 @@ if ($support_error !== '') {
                         <h3 class="text-base font-bold text-on-surface mb-2">2. How We Use Your Information</h3>
                         <ul class="list-disc ml-5 space-y-1">
                             <li>To provide and improve court booking, AI analysis, and shop services.</li>
-                            <li>To process payments and deliver order confirmations.</li>
+                            <li>To verify GCash/Maya QR receipts and deliver booking and order confirmations.</li>
                             <li>To send account-related notifications (booking confirmations, password resets, announcements).</li>
                             <li>To display your analysis history and performance trends in your dashboard.</li>
                             <li>To improve the AI model's accuracy using anonymized, aggregated data.</li>
@@ -512,7 +553,7 @@ if ($support_error !== '') {
                         <h3 class="text-base font-bold text-on-surface mb-2">4. Data Sharing</h3>
                         <p>We do not sell or rent your personal information. We may share data with:</p>
                         <ul class="list-disc ml-5 space-y-1 mt-2">
-                            <li><strong>Payment Processors:</strong> PayMongo (GCash) and PayPal for transaction processing only.</li>
+                            <li><strong>Payment verification:</strong> GCash and Maya QR receipts are reviewed manually by our staff. We do not use PayPal or PayMongo.</li>
                             <li><strong>Google:</strong> If you use Google Sign-In, basic profile info (name, email) is retrieved per your OAuth consent.</li>
                             <li><strong>Legal Authorities:</strong> When required by law or to protect our rights.</li>
                         </ul>
@@ -538,7 +579,7 @@ if ($support_error !== '') {
                         <ul class="list-disc ml-5 space-y-1">
                             <li><strong>Access:</strong> You may request a copy of all personal data we hold about you.</li>
                             <li><strong>Correction:</strong> You may update your profile information at any time via the dashboard.</li>
-                            <li><strong>Deletion:</strong> You may request full account deletion by emailing <a href="mailto:privacy@hipowerbc.xyz" class="text-primary font-semibold hover:underline">privacy@hipowerbc.xyz</a>. All your data will be permanently removed within 30 days.</li>
+                            <li><strong>Deletion:</strong> You may request full account deletion by emailing <a href="mailto:hipowerbc@gmail.com" class="text-primary font-semibold hover:underline">hipowerbc@gmail.com</a>. All your data will be permanently removed within 30 days.</li>
                             <li><strong>Export:</strong> You may request your data in a portable format.</li>
                         </ul>
                     </section>
@@ -565,7 +606,7 @@ if ($support_error !== '') {
 
                     <section>
                         <h3 class="text-base font-bold text-on-surface mb-2">11. Contact</h3>
-                        <p>For privacy-related inquiries, contact us at <a href="mailto:privacy@hipowerbc.xyz" class="text-primary font-semibold hover:underline">privacy@hipowerbc.xyz</a>.</p>
+                        <p>For privacy-related inquiries, contact us at <a href="mailto:hipowerbc@gmail.com" class="text-primary font-semibold hover:underline">hipowerbc@gmail.com</a>.</p>
                     </section>
                 </div>
             </div>
@@ -644,7 +685,10 @@ if (contactForm) {
                     if (errEl) errEl.classList.remove('hidden');
                     return;
                 }
-                if (succEl) succEl.classList.remove('hidden');
+                if (succEl) {
+                    succEl.textContent = data.message || "Message sent! We'll respond within 24 hours.";
+                    succEl.classList.remove('hidden');
+                }
                 setTimeout(() => { if (succEl) succEl.classList.add('hidden'); }, 6000);
             })
             .catch(() => {

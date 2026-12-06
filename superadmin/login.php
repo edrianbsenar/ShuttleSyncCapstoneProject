@@ -9,6 +9,10 @@ session_start();
 
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/auth_functions.php';
+require_once __DIR__ . '/../includes/password_policy.php';
+
+hp_password_ensure_schema($pdo);
 
 // Already logged in as SuperAdmin? Skip straight to the dashboard.
 if (!empty($_SESSION['sa_logged_in']) && $_SESSION['sa_role'] === 'SuperAdmin') {
@@ -26,6 +30,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($email === '' || $password === '') {
         $error = 'Please enter both email and password.';
+    } elseif (hp_auth_recent_failures($pdo, $email) >= HP_PASSWORD_LOCKOUT_ATTEMPTS) {
+        $error = 'Too many failed attempts. Please try again in ' . HP_PASSWORD_LOCKOUT_MINUTES . ' minutes.';
+        hp_auth_log($pdo, 'login_failed', false, null, $email);
     } else {
         $stmt = $pdo->prepare(
             "SELECT user_id, full_name, email, password_hash, role, account_status
@@ -36,12 +43,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (!$user || !password_verify($password, $user['password_hash'])) {
             $error = 'Invalid email or password.';
+            hp_auth_log($pdo, 'login_failed', false, $user ? (int) $user['user_id'] : null, $email);
         } elseif ($user['role'] !== 'SuperAdmin') {
             // Deliberately vague — don't reveal that the account exists
             // but lacks SuperAdmin access.
             $error = 'Invalid email or password.';
+            hp_auth_log($pdo, 'login_failed', false, (int) $user['user_id'], $email);
         } elseif ($user['account_status'] === 'Disabled') {
             $error = 'This account has been disabled.';
+            hp_auth_log($pdo, 'login_failed', false, (int) $user['user_id'], $email);
         } else {
             // Update the last_login timestamp when SuperAdmin logs in successfully
             $update_stmt = $pdo->prepare("UPDATE Users SET last_login = NOW() WHERE user_id = ?");
@@ -52,6 +62,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['sa_full_name'] = $user['full_name'];
             $_SESSION['sa_role']      = $user['role'];
             $_SESSION['sa_logged_in'] = true;
+
+            hp_auth_log($pdo, 'login', true, (int) $user['user_id'], $email);
+
             header('Location: index.php');
             exit;
         }

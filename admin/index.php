@@ -2,6 +2,10 @@
 require_once __DIR__ . '/../includes/session_boot.php';
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/auth_functions.php';
+require_once __DIR__ . '/../includes/password_policy.php';
+
+hp_password_ensure_schema($pdo);
 
 
 $error_message = '';
@@ -24,34 +28,55 @@ if (isset($_SESSION['logged_in']) && $_SESSION['logged_in'] === true) {
 // ==========================================
 if ($_SERVER["REQUEST_METHOD"] == "POST") {
     verify_csrf_token();
-    $login_input    = trim($_POST['email']);
-    $password_input = trim($_POST['password']);
+    $login_input    = trim($_POST['email'] ?? '');
+    $password_input = trim($_POST['password'] ?? '');
 
     if (empty($login_input) || empty($password_input)) {
         $error_message = "Please enter both your email and password.";
+    } elseif (hp_auth_recent_failures($pdo, $login_input) >= HP_PASSWORD_LOCKOUT_ATTEMPTS) {
+        $error_message = "Too many failed attempts. Please try again in " . HP_PASSWORD_LOCKOUT_MINUTES . " minutes.";
+        hp_auth_log($pdo, 'login_failed', false, null, $login_input);
     } else {
-        $stmt = $pdo->prepare("SELECT user_id, full_name, email, password_hash, role FROM Users WHERE email = :email LIMIT 1");
+        $stmt = $pdo->prepare("SELECT * FROM Users WHERE email = :email LIMIT 1");
         $stmt->execute(['email' => $login_input]);
         $user = $stmt->fetch();
 
         if ($user && !empty($user['password_hash']) && password_verify($password_input, $user['password_hash'])) {
             
             // STRICT ROLE CHECK: Only allow Admins and Head Managers
-            if ($user['role'] === 'Admin' || $user['role'] === 'Head Manager') {
-                $_SESSION['user_id']   = $user['user_id'];
-                $_SESSION['full_name'] = $user['full_name'];
-                $_SESSION['role']      = $user['role'];
-                $_SESSION['logged_in'] = true;
+            if ($user['role'] !== 'Admin' && $user['role'] !== 'Head Manager') {
+                // Correct password, but not an admin
+                $error_message = "Access Denied: You do not have administrative privileges.";
+                hp_auth_log($pdo, 'login_failed', false, (int) $user['user_id'], $login_input);
+            } elseif ((string) ($user['account_status'] ?? 'Active') === 'Disabled') {
+                $error_message = "This account has been disabled. Please contact support.";
+                hp_auth_log($pdo, 'login_failed', false, (int) $user['user_id'], $login_input);
+            } else {
+                $has_changed_column = array_key_exists('password_changed_at', $user);
+                $expiry = hp_password_expiration(
+                    $has_changed_column ? (string) $user['password_changed_at'] : null,
+                    $has_changed_column && isset($user['created_at']) ? (string) $user['created_at'] : null
+                );
+
+                hp_auth_start_session($user, false);
+
+                $pdo->prepare("UPDATE Users SET last_login = NOW() WHERE user_id = ?")
+                    ->execute([(int) $user['user_id']]);
+                hp_auth_log($pdo, 'login', true, (int) $user['user_id'], (string) $user['email']);
+
+                if ($expiry['expired']) {
+                    $_SESSION['force_password_change'] = true;
+                    header("Location: ../authentication/change_password?expired=1");
+                    exit;
+                }
 
                 header("Location: dashboard.php");
                 exit;
-            } else {
-                // Correct password, but not an admin
-                $error_message = "Access Denied: You do not have administrative privileges.";
             }
 
         } else {
             $error_message = "Invalid credentials. Please try again.";
+            hp_auth_log($pdo, 'login_failed', false, $user ? (int) $user['user_id'] : null, $login_input);
         }
     }
 }
