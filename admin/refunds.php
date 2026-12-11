@@ -15,6 +15,7 @@ if ($_SESSION['role'] !== 'Admin' && $_SESSION['role'] !== 'Head Manager') {
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
 require_once __DIR__ . '/../includes/mail_helper.php';
+require_once __DIR__ . '/../includes/refund_helper.php';
 
 $success_message = '';
 $error_message = '';
@@ -68,20 +69,37 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
             if ($new_status === 'Approved' && $current === 'Pending') {
                 $recipient = filter_var($refund_owner['email'] ?? '', FILTER_VALIDATE_EMAIL);
                 if ($recipient) {
+                    // Load calculation for accurate email.
+                    $calcLine = '';
+                    try {
+                        $rc = $pdo->prepare("SELECT original_amount, used_hours, unused_hours, deduction_amount, final_refund_amount, amount FROM refunds WHERE refund_id=? LIMIT 1");
+                        $rc->execute([$refund_id]);
+                        $rr = $rc->fetch(PDO::FETCH_ASSOC);
+                        if ($rr) {
+                            $orig = (float)($rr['original_amount'] ?? $rr['amount'] ?? 0);
+                            $used = (float)($rr['used_hours'] ?? 0);
+                            $unused = (float)($rr['unused_hours'] ?? 0);
+                            $ded = (float)($rr['deduction_amount'] ?? 0);
+                            $final = (float)($rr['final_refund_amount'] ?? $rr['amount'] ?? 0);
+                            $calcLine = "<p><b>Refund calculation:</b> Original ₱" . number_format($orig,2) . ", used " . number_format($used,2) . "h, unused " . number_format($unused,2) . "h, deductions ₱" . number_format($ded,2) . ", <b>final refundable ₱" . number_format($final,2) . "</b>.</p>";
+                        }
+                    } catch (Throwable $e) {}
                     $subject = 'HI-POWER refund request approved';
                     $body = "<div style='font-family:Arial,Helvetica,sans-serif;color:#0b1c30;'>"
                         . "<h2 style='color:#ff5722;'>Refund Request Approved</h2>"
                         . "<p>Hello <b>" . htmlspecialchars($refund_owner['full_name'] ?: 'Customer', ENT_QUOTES, 'UTF-8') . "</b>,</p>"
                         . "<p>Your refund request <b>" . htmlspecialchars($refund_ref, ENT_QUOTES, 'UTF-8') . "</b> has been approved by HI-POWER.</p>"
-                        . "<p>Approved and verified requests qualify for a <b>100% full refund</b> of the total amount paid. "
-                        . "Our team will process your refund and contact you if any additional verification is needed.</p>"
-                        . "<p>If you have questions, reply to this email or contact support@hipowerbc.xyz.</p>"
+                        . $calcLine
+                        . "<p>Only unused reservation time is refundable. Used time is not refundable. Any applicable cancellation deduction has been applied in the final amount shown above.</p>"
+                        . "<p>Our team will process your refund manually and contact you if any additional verification is needed.</p>"
+                        . "<p>If you have questions, reply to this email or contact hipowerbc@gmail.com.</p>"
                         . "<p>Thank you,<br>HI-POWER Support</p></div>";
                     $alt = "Hello " . ($refund_owner['full_name'] ?: 'Customer') . ",\n\n"
-                        . "Your refund request " . $refund_ref . " has been approved by HI-POWER.\n\n"
-                        . "Approved and verified requests qualify for a 100% full refund of the total amount paid.\n"
-                        . "Our team will process your refund and contact you if any additional verification is needed.\n\n"
-                        . "If you have questions, reply to this email or contact support@hipowerbc.xyz.\n\n"
+                        . "Your refund request " . $refund_ref . " has been approved by HI-POWER.\n"
+                        . ($calcLine ? strip_tags(str_replace(['<br>','<br/>'], "\n", $calcLine)) . "\n" : "")
+                        . "Only unused reservation time is refundable. Used time is not refundable. Any applicable cancellation deduction has been applied.\n"
+                        . "Our team will process your refund manually and contact you if any additional verification is needed.\n\n"
+                        . "If you have questions, reply to this email or contact hipowerbc@gmail.com.\n\n"
                         . "Thank you,\nHI-POWER Support";
                     // Mail failures are logged by the helper and never undo the approval.
                     if (hp_mail_send($recipient, $refund_owner['full_name'] ?: 'Customer', $subject, $body, $alt)) {
@@ -187,14 +205,13 @@ try {
                 <h1 class="text-2xl font-bold text-on-surface tracking-tight">Refund Requests</h1>
                 <p class="text-sm text-on-surface-variant mt-0.5">Review and process customer requests.</p>
                 <div class="hp-page-actions mt-4 no-print">
-                    <button type="button" class="hp-action hp-action--primary" onclick="exportRefundsCSV()"><span class="material-symbols-outlined">download</span> Export CSV</button>
                     <button type="button" class="hp-action" onclick="window.print()"><span class="material-symbols-outlined">print</span> Print</button>
                 </div>
             </div>
         </div>
         <div class="mt-4 p-4 bg-amber-50 border border-amber-200 rounded-2xl text-sm text-amber-900">
             <p class="font-bold mb-1">Policy reminder</p>
-            <p>Players can request a refund directly from an <strong>approved court booking</strong> or a <strong>confirmed shop order</strong>. Every request must include a <strong>proof file</strong> (receipt, screenshot, or supporting document). Approved and verified requests qualify for a <strong>100% full refund</strong> of the amount paid, processed manually after admin review and reimbursement.</p>
+            <p>Refunds for reservations are based on <strong>unused time only</strong>. Used reservation hours are not refundable. The system calculates original payment, used hours, unused hours, deductions/cancellation fee, and the final refundable amount before confirmation. Approved refunds are processed manually after admin review.</p>
         </div>
     </div>
 
@@ -317,21 +334,6 @@ try {
 </main>
 
 <script>
-    function exportRefundsCSV() {
-        const table = document.getElementById('refundsTable');
-        if (!table) return;
-        const rows = Array.from(table.querySelectorAll('tr')).map(row =>
-            Array.from(row.querySelectorAll('th, td')).slice(0, 7).map(cell =>
-                '"' + (cell.innerText || '').replace(/\\s+/g, ' ').trim().replace(/"/g, '""') + '"'
-            ).join(',')
-        );
-        const blob = new Blob(["\\uFEFF" + rows.join("\\r\\n")], {type:'text/csv;charset=utf-8;'});
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url; a.download = 'hi-power-refunds-' + new Date().toISOString().slice(0,10) + '.csv';
-        document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
-    }
-
     function processRefund(refundId, status) {
         const labels = { 'Approved': 'approve', 'Refunded': 'mark as refunded', 'Rejected': 'reject' };
         let note = prompt('Optional note for this action (e.g. reference number):', '');

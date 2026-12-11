@@ -171,19 +171,24 @@ if ($is_logged_in) {
 
             <!-- Stock Bar -->
             <div class="mb-6">
-                <div class="flex items-center justify-between mb-1.5">
+                <div class="flex items-center justify-between mb-1.5 gap-3">
                     <span class="text-xs font-bold text-on-surface-variant">Availability</span>
                     <?php if ($is_out_of_stock): ?>
-                        <span class="text-xs font-bold text-accent">Out of Stock</span>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-100 text-red-700 text-[11px] font-extrabold uppercase tracking-wide">Out of Stock</span>
+                    <?php elseif ((int)$product['stock_quantity'] <= 3): ?>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200 text-[11px] font-extrabold uppercase tracking-wide">Only <?php echo (int)$product['stock_quantity']; ?> Left!</span>
                     <?php elseif ($is_low_stock): ?>
-                        <span class="text-xs font-bold text-amber-600">Only <?php echo $product['stock_quantity']; ?> remaining</span>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-extrabold uppercase tracking-wide">Low Stock (<?php echo (int)$product['stock_quantity']; ?> left)</span>
                     <?php else: ?>
-                        <span class="text-xs font-bold text-green-600">In Stock (<?php echo $product['stock_quantity']; ?>)</span>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-green-50 text-green-700 border border-green-200 text-[11px] font-extrabold uppercase tracking-wide">In Stock</span>
                     <?php endif; ?>
                 </div>
                 <div class="stock-bar">
-                    <div class="stock-bar-fill <?php echo $is_out_of_stock ? 'bg-accent' : ($is_low_stock ? 'bg-amber-500' : 'bg-green-500'); ?>" style="width:<?php echo min(100, ($product['stock_quantity'] / 50) * 100); ?>%"></div>
+                    <div class="stock-bar-fill <?php echo $is_out_of_stock ? 'bg-accent' : (((int)$product['stock_quantity'] <= 3) ? 'bg-red-500' : ($is_low_stock ? 'bg-amber-500' : 'bg-green-500')); ?>" style="width:<?php echo min(100, ((int)$product['stock_quantity'] / 50) * 100); ?>%"></div>
                 </div>
+                <?php if (!$is_out_of_stock && (int)$product['stock_quantity'] <= 3): ?>
+                    <p class="mt-2 text-xs font-semibold text-red-600">Hurry - only <?php echo (int)$product['stock_quantity']; ?> left in stock.</p>
+                <?php endif; ?>
             </div>
 
             <!-- Info Cards -->

@@ -10,6 +10,7 @@ require_once __DIR__ . '/../includes/config.php';
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/notification_helper.php';
 require_once __DIR__ . '/../includes/mail_helper.php';
+require_once __DIR__ . '/../includes/terms_helper.php';
 
 Config::load();
 
@@ -20,13 +21,30 @@ if (!isset($_SESSION['logged_in']) || $_SESSION['logged_in'] !== true) {
 }
 
 $user_id = $_SESSION['user_id'];
-$action = $_GET['action'] ?? $_POST['action'] ?? '';
-$booking_id = (int)($_POST['booking_id'] ?? 0);
+$rawInput = file_get_contents('php://input');
+$jsonInput = json_decode($rawInput, true);
+if (!is_array($jsonInput)) $jsonInput = [];
+$action = $_GET['action'] ?? $_POST['action'] ?? ($jsonInput['action'] ?? '');
+$booking_id = (int)($_POST['booking_id'] ?? ($jsonInput['booking_id'] ?? 0));
+$accept_terms = $_POST['accept_terms'] ?? ($jsonInput['accept_terms'] ?? null);
+$terms_version = (string)($_POST['terms_version'] ?? ($jsonInput['terms_version'] ?? ''));
 
 // Optional confirmation email from book_and_pay.php. Invalid/blank values are
 // ignored so the account email remains the fallback.
-if ($booking_id > 0 && array_key_exists('notification_email', $_POST)) {
-    hp_save_booking_notification_email($pdo, $booking_id, $user_id, (string)$_POST['notification_email']);
+$notifEmail = null;
+if (array_key_exists('notification_email', $_POST)) $notifEmail = (string)$_POST['notification_email'];
+elseif (array_key_exists('notification_email', $jsonInput)) $notifEmail = (string)$jsonInput['notification_email'];
+if ($booking_id > 0 && $notifEmail !== null) {
+    hp_save_booking_notification_email($pdo, $booking_id, $user_id, $notifEmail);
+}
+
+function hp_booking_require_terms($accept_terms, string $terms_version): void {
+    $accepted = ($accept_terms === 1 || $accept_terms === '1' || $accept_terms === true || $accept_terms === 'on' || $accept_terms === 'yes');
+    if (!$accepted) throw new Exception('You must agree to the Terms & Conditions before confirming payment.');
+    $terms_version = trim($terms_version);
+    if ($terms_version !== '' && $terms_version !== hp_terms_current_version()) {
+        throw new Exception('The Terms & Conditions were updated. Please review and agree to the latest version.');
+    }
 }
 
 // ==========================================
@@ -67,6 +85,7 @@ try {
         // ==========================================
         case 'create_paypal_order':
             if (!$booking_id) throw new Exception('Missing booking ID');
+            hp_booking_require_terms($accept_terms, $terms_version);
             $info = getBookingWithTax($booking_id, $user_id, $pdo);
             $booking = $info['booking'];
             
@@ -171,7 +190,17 @@ try {
             
             $txn_id = $capture['id'];
             
-            $pdo->prepare("UPDATE Bookings SET status = 'Confirmed' WHERE booking_id = ? AND status = 'Pending Payment'")->execute([$booking_id]);
+            $termsId = 0;
+            try {
+                $termsId = hp_record_terms_acceptance($pdo, [
+                    'user_id' => $user_id,
+                    'booking_id' => $booking_id,
+                    'context_type' => 'booking_online_paypal',
+                    'context_ref' => (string)$booking_id,
+                    'terms_version' => hp_terms_current_version(),
+                ]);
+            } catch (Throwable $e) { error_log('Terms acceptance save failed: ' . $e->getMessage()); }
+            $pdo->prepare("UPDATE Bookings SET status = 'Confirmed', terms_acceptance_id = COALESCE(NULLIF(terms_acceptance_id,0), ?) WHERE booking_id = ? AND status = 'Pending Payment'")->execute([$termsId ?: null, $booking_id]);
             
             // Notify player
             try {
@@ -195,8 +224,9 @@ try {
         // PAYMONGO: CREATE CHECKOUT SESSION
         // ==========================================
         case 'create_paymongo_session':
-            $payment_method = $_POST['payment_method'] ?? 'gcash';
+            $payment_method = $_POST['payment_method'] ?? ($jsonInput['payment_method'] ?? 'gcash');
             if (!$booking_id) throw new Exception('Missing booking ID');
+            hp_booking_require_terms($accept_terms, $terms_version);
             $info = getBookingWithTax($booking_id, $user_id, $pdo);
             $booking = $info['booking'];
             
@@ -244,6 +274,18 @@ try {
             $checkout_url = $resp['data']['data']['attributes']['checkout_url'];
             $session_id = $resp['data']['data']['id'];
             
+            // Record terms acceptance at checkout initiation (idempotent-ish per attempt; actual payment confirmation happens later).
+            try {
+                $termsId = hp_record_terms_acceptance($pdo, [
+                    'user_id' => $user_id,
+                    'booking_id' => $booking_id,
+                    'context_type' => 'booking_online_paymongo_' . preg_replace('/[^a-z0-9_]/i','', (string)$payment_method),
+                    'context_ref' => (string)$booking_id,
+                    'terms_version' => hp_terms_current_version(),
+                ]);
+                $pdo->prepare("UPDATE Bookings SET terms_acceptance_id = COALESCE(NULLIF(terms_acceptance_id,0), ?) WHERE booking_id = ? AND user_id = ?")->execute([$termsId ?: null, $booking_id, $user_id]);
+            } catch (Throwable $e) { error_log('Terms acceptance save failed: ' . $e->getMessage()); }
+
             echo json_encode(['success' => true, 'checkout_url' => $checkout_url, 'booking_id' => $booking_id]);
             break;
 

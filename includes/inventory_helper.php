@@ -86,10 +86,18 @@ if (!function_exists('deduct_stock_for_order')) {
             $items->execute([$order_id]);
 
             $update = $pdo->prepare("UPDATE Products
-                                     SET stock_quantity = GREATEST(stock_quantity - ?, 0)
-                                     WHERE product_id = ?");
+                                     SET stock_quantity = stock_quantity - ?
+                                     WHERE product_id = ? AND stock_quantity >= ?");
             while ($row = $items->fetch(PDO::FETCH_ASSOC)) {
-                $update->execute([(int)$row['quantity'], (int)$row['product_id']]);
+                $qty = (int)$row['quantity'];
+                $pid = (int)$row['product_id'];
+                if ($qty <= 0 || $pid <= 0) {
+                    continue;
+                }
+                $update->execute([$qty, $pid, $qty]);
+                if ($update->rowCount() < 1) {
+                    throw new RuntimeException('Insufficient stock for product #' . $pid . ' while reserving the order.');
+                }
             }
 
             if ($owns_transaction) {

@@ -296,30 +296,32 @@ $cat_icons = ['Rackets'=>'sports_tennis','Shuttlecocks'=>'sports_baseball','Shoe
             position: absolute;
             top: 9px;
             left: 9px;
-            background: rgba(8,127,91,0.1);
-            border: 1px solid rgba(8,127,91,0.3);
+            background: #ECFDF5;
+            border: 1px solid #A7F3D0;
             color: #087F5B;
             border-radius: 20px;
-            padding: 4px 10px;
-            font-size: 9px;
+            padding: 6px 11px;
+            font-size: 10px;
             font-weight: 800;
-            letter-spacing: .03em;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+            letter-spacing: .02em;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.08);
             z-index: 2;
         }
         .shop-stock::before {
             content: '';
             display: inline-block;
-            width: 6px;
-            height: 6px;
+            width: 7px;
+            height: 7px;
             border-radius: 50%;
-            background: #087F5B;
-            margin-right: 5px;
+            background: #10B981;
+            margin-right: 6px;
+            vertical-align: middle;
         }
-        .shop-stock.low { background: #FEF3C7; border-color: #FDE68A; color: #B45309; }
-        .shop-stock.low::before { background: #F59E0B; }
-        .shop-stock.out { background: #FEE2E2; border-color: #FECACA; color: #B91C1C; }
+        .shop-stock.low { background: #FFFBEB; border-color: #FCD34D; color: #92400E; box-shadow: 0 4px 12px rgba(245,158,11,.2); }
+        .shop-stock.low::before { background: #F59E0B; animation: pulseDot 1.2s infinite; }
+        .shop-stock.out { background: #FEF2F2; border-color: #FCA5A5; color: #B91C1C; }
         .shop-stock.out::before { background: #EF4444; }
+        @keyframes pulseDot { 0%,100%{ transform:scale(1); opacity:1;} 50%{ transform:scale(1.5); opacity:.45;} }
         .shop-out-overlay {
             position: absolute;
             inset: 0;
@@ -367,16 +369,21 @@ $cat_icons = ['Rackets'=>'sports_tennis','Shuttlecocks'=>'sports_baseball','Shoe
         }
         .shop-price { font-size: 17px; font-weight: 800; color: #FF5722; }
         .shop-stocktag {
+            display:inline-flex; align-items:center; gap:6px;
             font-size: 10px;
-            color: #087F5B;
-            background: rgba(8,127,91,0.1);
-            padding: 5px 9px;
-            border-radius: 8px;
+            color: #065F46;
+            background: #ECFDF5;
+            border: 1px solid #A7F3D0;
+            padding: 5px 10px;
+            border-radius: 999px;
             white-space: nowrap;
-            font-weight: 700;
+            font-weight: 800;
         }
-        .shop-stocktag.low { color: #B45309; background: #FEF3C7; }
-        .shop-stocktag.out { color: #B91C1C; background: #FEE2E2; }
+        .shop-stocktag::before { content:''; width:7px; height:7px; border-radius:50%; background:#10B981; flex:0 0 auto; }
+        .shop-stocktag.low { color: #92400E; background: #FFFBEB; border-color:#FCD34D; }
+        .shop-stocktag.low::before { background:#F59E0B; }
+        .shop-stocktag.out { color: #B91C1C; background: #FEF2F2; border-color:#FECACA; }
+        .shop-stocktag.out::before { background:#EF4444; }
         .shop-buy {
             display: flex;
             align-items: center;
@@ -538,16 +545,28 @@ $cat_icons = ['Rackets'=>'sports_tennis','Shuttlecocks'=>'sports_baseball','Shoe
     <section class="shop-products" aria-label="Products">
         <?php if (count($products) > 0): ?>
             <?php foreach ($products as $product):
-                $is_out = $product['stock_quantity'] <= 0;
-                $is_low = $product['stock_quantity'] > 0 && $product['stock_quantity'] <= 5;
+                $stockQty = max(0, (int)$product['stock_quantity']);
+                $is_out = $stockQty <= 0;
+                $is_low = $stockQty > 0 && $stockQty <= 5;
                 $images = json_decode($product['image_url'], true);
                 $img = (is_array($images) && count($images) > 0) ? $images[0] : ($product['image_url'] ?? '');
                 if (!empty($img) && file_exists($img)) { $img_url = htmlspecialchars($img); }
                 else { $img_url = "https://picsum.photos/seed/prod_" . $product['product_id'] . "/400/400"; }
 
                 $stock_class = $is_out ? 'out' : ($is_low ? 'low' : 'ok');
-                $stock_label = $is_out ? 'Out of Stock' : ($is_low ? 'Only ' . (int)$product['stock_quantity'] . ' left' : 'In Stock');
-                $badge_label = $is_out ? 'SOLD OUT' : ($is_low ? 'LOW STOCK' : 'IN STOCK');
+                if ($is_out) {
+                    $stock_label = 'Out of Stock';
+                    $badge_label = 'Out of Stock';
+                } elseif ($stockQty <= 3) {
+                    $stock_label = 'Only ' . $stockQty . ' Left!';
+                    $badge_label = 'Only ' . $stockQty . ' Left!';
+                } elseif ($is_low) {
+                    $stock_label = 'Low Stock (' . $stockQty . ' left)';
+                    $badge_label = 'Low Stock';
+                } else {
+                    $stock_label = 'In Stock';
+                    $badge_label = 'In Stock';
+                }
             ?>
             <article class="shop-card">
                 <div class="shop-photo">

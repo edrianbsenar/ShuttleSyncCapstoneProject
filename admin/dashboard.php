@@ -35,23 +35,7 @@ try { $recent_products = $pdo->query("SELECT product_id, name, category, price, 
 try { $recent_orders = $pdo->query("SELECT o.order_id, o.order_date, o.total_amount, o.status, u.full_name FROM Orders o JOIN Users u ON o.user_id = u.user_id ORDER BY o.order_date DESC LIMIT 5")->fetchAll(); } catch(PDOException $e) { $recent_orders = []; }
 try { $recent_bookings = $pdo->query("SELECT b.booking_reference, b.booking_date, b.start_time, b.end_time, b.status, b.total_price, c.name as court_name, u.full_name FROM Bookings b JOIN Courts c ON b.court_id = c.court_id JOIN Users u ON b.user_id = u.user_id ORDER BY b.booking_date DESC, b.start_time DESC LIMIT 5")->fetchAll(); } catch(PDOException $e) { $recent_bookings = []; }
 
-if (isset($_GET['export']) && $_GET['export'] === 'csv') {
-    header('Content-Type: text/csv; charset=utf-8');
-    header('Content-Disposition: attachment; filename="hi-power-admin-summary-' . date('Y-m-d') . '.csv"');
-    $out = fopen('php://output', 'w');
-    fputcsv($out, ['Metric', 'Value']);
-    fputcsv($out, ['Report date', date('Y-m-d')]);
-    fputcsv($out, ['Total revenue (PHP)', number_format($total_revenue, 2, '.', '')]);
-    fputcsv($out, ['Total bookings', $total_bookings]);
-    fputcsv($out, ['Pending orders', $pending_orders]);
-    fputcsv($out, ['Registered players', $total_users]);
-    fputcsv($out, ['Pending bookings', $pending_bookings]);
-    fputcsv($out, ['Pending payments', $pending_payments]);
-    fputcsv($out, ['Pending refunds', $pending_refunds]);
-    fputcsv($out, ['Low stock products', $low_stock_count]);
-    fclose($out);
-    exit;
-}
+
 ?>
 <!DOCTYPE html>
 <html class="light" lang="en">
@@ -80,7 +64,6 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         <h1 class="text-2xl md:text-3xl font-bold text-on-surface"><?php echo htmlspecialchars($admin_name); ?></h1>
         <p class="text-sm text-on-surface-variant mt-1">Here's your facility overview for today.</p>
         <div class="hp-page-actions mt-4 no-print">
-            <a href="dashboard.php?export=csv" class="hp-action hp-action--primary"><span class="material-symbols-outlined">download</span> Export CSV</a>
             <button type="button" onclick="window.print()" class="hp-action"><span class="material-symbols-outlined">print</span> Print Dashboard</button>
         </div>
     </div>

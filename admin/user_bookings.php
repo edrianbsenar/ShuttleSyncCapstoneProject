@@ -16,6 +16,8 @@ require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
 require_once __DIR__ . '/../includes/notification_helper.php';
 require_once __DIR__ . '/../includes/mail_helper.php';
+require_once __DIR__ . '/../includes/refund_helper.php';
+require_once __DIR__ . '/../includes/inventory_helper.php';
 
 $admin_name = $_SESSION['full_name'];
 $admin_role = $_SESSION['role'];
@@ -509,10 +511,10 @@ try {
                 <div class="flex justify-between gap-3"><span class="text-on-surface-variant">Court</span><strong id="res_court_name">—</strong></div>
                 <div class="flex justify-between gap-3"><span class="text-on-surface-variant">Schedule</span><strong id="res_schedule">—</strong></div>
                 <div class="flex justify-between gap-3"><span class="text-on-surface-variant">Amount paid</span><strong id="res_amount">—</strong></div>
-                <div class="flex justify-between gap-3"><span class="text-on-surface-variant">Refund</span><strong class="text-emerald-600">100% full refund</strong></div>
+                <div class="flex justify-between gap-3"><span class="text-on-surface-variant">Refund policy</span><strong class="text-emerald-600">Unused time only</strong></div>
             </div>
             <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 leading-relaxed">
-                This cancels the court slot and records a <strong>100% refund</strong> for the booking. Verify the payment in the Payments page first, then mark the request as <strong>Refunded</strong> in Refund Requests after reimbursing the customer.
+                This cancels the slot and records a <strong>server-calculated partial refund</strong>. Used reservation hours are not refundable. Only unused remaining time is refundable, minus any configured cancellation deduction. The final amount is calculated and stored when you confirm.
             </div>
             <div>
                 <label class="block text-xs font-bold text-on-surface-variant uppercase tracking-widest mb-2">Reason / admin note</label>
@@ -520,7 +522,7 @@ try {
             </div>
             <div class="flex gap-3 pt-1">
                 <button type="button" onclick="closeRefundModal()" class="flex-1 h-11 bg-surface border border-outline-variant/60 text-on-surface rounded-xl font-bold text-sm hover:bg-surface-container-high transition-all">Cancel</button>
-                <button type="submit" class="flex-1 h-11 bg-emerald-600 text-white rounded-xl font-bold text-sm hover:brightness-110 transition-all">Approve 100% Refund</button>
+                <button type="submit" class="flex-1 h-11 bg-emerald-600 text-white rounded-xl font-bold text-sm hover:brightness-110 transition-all">Approve Calculated Refund</button>
             </div>
         </form>
     </div>
@@ -613,6 +615,53 @@ try {
             if (emptyRow) {
                 if (visibleCount === 0) {
                     emptyRow.style.display = '';
+                    const td = emptyRow.querySelector('td');
+                    if (td) {
+                        td.innerHTML = '<div class="flex flex-col items-center py-12"><span class="material-symbols-outlined text-outline-variant text-[48px] mb-3">search_off</span><p class="text-on-surface-variant font-semibold text-sm">No matching bookings</p><p class="text-outline text-xs mt-1">Try adjusting your search or filter criteria.</p></div>';
+                    }
+                } else {
+                    emptyRow.style.display = 'none';
+                }
+            }
+        }
+
+        // Auto-hide alerts
+        const alerts = document.querySelectorAll('.bg-emerald-50, .bg-red-50');
+        if (alerts.length > 0) {
+            setTimeout(() => {
+                alerts.forEach(alert => {
+                    alert.style.transition = 'opacity 0.5s ease, transform 0.5s ease';
+                    alert.style.opacity = '0';
+                    alert.style.transform = 'translateY(-8px)';
+                    setTimeout(() => alert.remove(), 500);
+                });
+            }, 5000);
+        }
+
+        // Entrance animation
+        const rows = document.querySelectorAll('tbody tr[data-status]');
+        rows.forEach((row, index) => {
+            row.style.opacity = '0';
+            row.style.transform = 'translateY(8px)';
+            setTimeout(() => {
+                row.style.transition = 'all 0.35s cubic-bezier(0.16, 1, 0.3, 1)';
+                row.style.opacity = '1';
+                row.style.transform = 'translateY(0)';
+            }, 60 + index * 40);
+        });
+
+        // Button press effect
+        document.querySelectorAll('button:not([type="submit"])').forEach(el => {
+            el.addEventListener('mousedown', () => { el.style.transform = 'scale(0.93)'; });
+            el.addEventListener('mouseup', () => { el.style.transform = 'scale(1)'; });
+            el.addEventListener('mouseleave', () => { el.style.transform = 'scale(1)'; });
+        });
+    });
+</script>
+
+</body>
+</html>
+w.style.display = '';
                     const td = emptyRow.querySelector('td');
                     if (td) {
                         td.innerHTML = '<div class="flex flex-col items-center py-12"><span class="material-symbols-outlined text-outline-variant text-[48px] mb-3">search_off</span><p class="text-on-surface-variant font-semibold text-sm">No matching bookings</p><p class="text-outline text-xs mt-1">Try adjusting your search or filter criteria.</p></div>';

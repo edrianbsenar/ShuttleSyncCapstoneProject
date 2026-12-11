@@ -14,6 +14,8 @@ if ($_SESSION['role'] !== 'Admin' && $_SESSION['role'] !== 'Head Manager') {
 
 require_once __DIR__ . '/../includes/database_connect.php';
 require_once __DIR__ . '/../includes/csrf_helper.php';
+require_once __DIR__ . '/../includes/mail_helper.php';
+require_once __DIR__ . '/../includes/notification_helper.php';
 
 $admin_name = $_SESSION['full_name'];
 $admin_role = $_SESSION['role'];
@@ -109,7 +111,38 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
                         ->execute([$notes, $court_id]);
                 }
 
+                // Create maintenance schedule record.
+                $schedule_id = null;
+                try {
+                    hp_ensure_maintenance_schema($pdo);
+                    $creator = (int)($_SESSION['user_id'] ?? 0);
+                    $msStmt = $pdo->prepare("INSERT INTO court_maintenance_schedules (court_id, start_datetime, end_datetime, reason, created_by, status, created_at) VALUES (?,?,?,?,?, 'active', NOW())");
+                    $msStmt->execute([$court_id, $start_sql, $end_sql, $notes, $creator ?: null]);
+                    $schedule_id = (int)$pdo->lastInsertId();
+                } catch (Throwable $e) { error_log('Maintenance schedule save failed: '.$e->getMessage()); }
+
+                // Affected active bookings (for notification). We notify even if not overriding.
+                $affectedStmt = $pdo->prepare("
+                    SELECT b.booking_id, b.user_id, b.booking_date, b.start_time, b.end_time, b.status,
+                           u.full_name, COALESCE(NULLIF(b.notification_email,''), u.email) AS email,
+                           c.name AS court_name
+                    FROM Bookings b
+                    JOIN Users u ON u.user_id = b.user_id
+                    JOIN Courts c ON c.court_id = b.court_id
+                    WHERE b.court_id = ?
+                      AND b.status IN ('Confirmed','Pending Payment','Pending')
+                      AND TIMESTAMP(b.booking_date, b.start_time) < ?
+                      AND TIMESTAMP(b.booking_date, b.end_time) > ?
+                    ORDER BY b.booking_date ASC, b.start_time ASC
+                ");
+                $affectedStmt->execute([$court_id, $end_sql, $start_sql]);
+                $affectedBookings = $affectedStmt->fetchAll(PDO::FETCH_ASSOC);
+
                 $cancelled = 0;
+                $notified = 0;
+                $notifyFailed = 0;
+                $alternativesFound = 0;
+
                 if ($conflict_count > 0 && $override) {
                     try {
                         $stmt = $pdo->prepare("UPDATE Bookings SET status = 'Cancelled', cancel_reason = 'Court placed under maintenance', cancelled_at = NOW() WHERE court_id = ? AND status IN ('Confirmed','Pending Payment','Pending') AND TIMESTAMP(booking_date, start_time) < ? AND TIMESTAMP(booking_date, end_time) > ?");
@@ -123,10 +156,77 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
 
                 $pdo->commit();
 
-                $success_message = "Court marked as Under Maintenance.";
-                if ($cancelled > 0) {
-                    $success_message .= " {$cancelled} conflicting booking(s) cancelled and released.";
+                // Send notifications after commit (mail failures must not roll back DB changes).
+                foreach ($affectedBookings as $ab) {
+                    $alt = null;
+                    try { $alt = hp_find_alternative_court_for_booking($pdo, (int)$court_id, (string)$ab['booking_date'], (string)$ab['start_time'], (string)$ab['end_time']); } catch (Throwable $e) { $alt = null; }
+                    $altText = $alt ? ($alt['name'] . ' (same schedule)') : 'No same-time alternative court currently available.';
+                    if ($alt) $alternativesFound++;
+
+                    // Duplicate guard via maintenance_notifications unique(schedule_id, booking_id)
+                    $shouldSend = true;
+                    $notifId = null;
+                    try {
+                        hp_ensure_maintenance_schema($pdo);
+                        if ($schedule_id) {
+                            $chk = $pdo->prepare("SELECT notification_id, status FROM maintenance_notifications WHERE schedule_id = ? AND booking_id = ? LIMIT 1");
+                            $chk->execute([$schedule_id, (int)$ab['booking_id']]);
+                            $existingNotif = $chk->fetch(PDO::FETCH_ASSOC);
+                            if ($existingNotif && $existingNotif['status'] === 'sent') {
+                                $shouldSend = false;
+                            } elseif ($existingNotif) {
+                                $notifId = (int)$existingNotif['notification_id'];
+                                $pdo->prepare("UPDATE maintenance_notifications SET email_to=?, alternative_court_id=?, alternative_text=?, status='pending', error_message=NULL WHERE notification_id=?")
+                                    ->execute([$ab['email'] ?? null, $alt['court_id'] ?? null, $altText, $notifId]);
+                            } else {
+                                $insN = $pdo->prepare("INSERT INTO maintenance_notifications (schedule_id, booking_id, user_id, email_to, alternative_court_id, alternative_text, status, created_at) VALUES (?,?,?,?,?,?, 'pending', NOW())");
+                                $insN->execute([$schedule_id, (int)$ab['booking_id'], (int)$ab['user_id'], $ab['email'] ?? null, $alt['court_id'] ?? null, $altText]);
+                                $notifId = (int)$pdo->lastInsertId();
+                            }
+                        }
+                    } catch (Throwable $e) { /* allow send attempt */ }
+
+                    $sent = false;
+                    $err = null;
+                    if ($shouldSend) {
+                        try {
+                            $sent = hp_send_court_maintenance_email($pdo, $ab, [
+                                'start' => $start_sql,
+                                'end' => $end_sql,
+                                'reason' => $notes,
+                                'alternative_text' => $altText,
+                            ]);
+                            if (!$sent) $err = 'Mail send returned false (SMTP/config issue).';
+                        } catch (Throwable $e) {
+                            $sent = false;
+                            $err = $e->getMessage();
+                        }
+                    }
+
+                    if ($notifId) {
+                        try {
+                            $pdo->prepare("UPDATE maintenance_notifications SET status=?, error_message=?, sent_at=? WHERE notification_id=?")
+                                ->execute([$sent ? 'sent' : ($shouldSend ? 'failed' : 'sent'), $err, $sent ? date('Y-m-d H:i:s') : null, $notifId]);
+                        } catch (Throwable $e) {}
+                    }
+
+                    // In-app notification too.
+                    try {
+                        $msg = 'Your booking ' . '#BK-' . str_pad((string)$ab['booking_id'],5,'0',STR_PAD_LEFT) . ' on ' . date('M d, Y', strtotime((string)$ab['booking_date'])) . ' ' . date('g:i A', strtotime((string)$ab['start_time'])) . '-' . date('g:i A', strtotime((string)$ab['end_time'])) . ' is affected by court maintenance (' . date('M d, Y g:i A', strtotime($start_sql)) . ' to ' . date('M d, Y g:i A', strtotime($end_sql)) . '). Reason: ' . ($notes ?: 'Scheduled maintenance') . '. Suggested: ' . $altText . '. No automatic transfer was made.';
+                        $pdo->prepare("INSERT INTO notifications (user_id, type, title, message, link) VALUES (?, 'booking_cancelled', ?, ?, '/playerdashboard.php')")
+                            ->execute([(int)$ab['user_id'], 'Court maintenance notice', $msg]);
+                    } catch (Throwable $e) { /* notifications table may not exist */ }
+
+                    if ($sent) $notified++; elseif ($shouldSend) $notifyFailed++;
                 }
+
+                $success_message = "Court marked as Under Maintenance.";
+                if ($schedule_id) $success_message .= " Schedule #{$schedule_id} saved.";
+                if ($conflict_count > 0) $success_message .= " {$conflict_count} affected booking(s) detected.";
+                if ($cancelled > 0) $success_message .= " {$cancelled} conflicting booking(s) cancelled and released.";
+                if ($notified > 0) $success_message .= " {$notified} customer email notification(s) sent.";
+                if ($notifyFailed > 0) $success_message .= " {$notifyFailed} email(s) failed (check mail logs).";
+                if ($alternativesFound > 0) $success_message .= " {$alternativesFound} alternative court suggestion(s) found.";
             } catch (Exception $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
                 $error_message = $e->getMessage();

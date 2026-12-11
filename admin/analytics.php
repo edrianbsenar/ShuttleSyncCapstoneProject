@@ -202,9 +202,6 @@ $period_label = ['day' => 'Daily', 'week' => 'Weekly', 'month' => 'Monthly'][$gr
             <p class="text-sm text-on-surface-variant mt-1">Revenue intelligence &amp; facility performance metrics.</p>
         </div>
         <div class="flex gap-2">
-            <a href="analytics?from=<?php echo urlencode($from); ?>&to=<?php echo urlencode($to); ?>&group=<?php echo urlencode($group); ?>&export=csv" class="h-10 px-4 bg-white border border-outline-variant/50 rounded-xl font-bold text-xs text-on-surface flex items-center gap-2 hover:bg-surface-container-high transition">
-                <span class="material-symbols-outlined text-[18px]">download</span> Export CSV
-            </a>
             <button onclick="window.print()" class="h-10 px-4 bg-white border border-outline-variant/50 rounded-xl font-bold text-xs text-on-surface flex items-center gap-2 hover:bg-surface-container-high transition">
                 <span class="material-symbols-outlined text-[18px]">print</span> Print
             </button>

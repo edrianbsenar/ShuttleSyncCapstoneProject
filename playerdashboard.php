@@ -16,8 +16,12 @@ header('Pragma: no-cache');
 
 require_once __DIR__ . '/includes/database_connect.php';
 require_once __DIR__ . '/includes/inventory_helper.php';
+require_once __DIR__ . '/includes/refund_helper.php';
+require_once __DIR__ . '/includes/pickup_helper.php';
 
 inventory_ensure_schema($pdo);
+hp_refunds_ensure_schema($pdo);
+hp_pickup_ensure_schema($pdo);
 
 /**
  * A refund may only be requested once the payment has been accepted.
@@ -322,6 +326,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     exit;
 }
 
+// Handle AJAX refund preview (shows partial refund calculation before submit)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'preview_refund') {
+    verify_csrf_token();
+    header('Content-Type: application/json');
+    $order_id   = (int)($_POST['order_id'] ?? 0);
+    $booking_id = (int)($_POST['booking_id'] ?? 0);
+    try {
+        if ($booking_id > 0) {
+            $q = $pdo->prepare("SELECT b.booking_id, b.total_price, b.status, b.booking_date, b.start_time, b.end_time, b.cancelled_at FROM Bookings b WHERE b.booking_id = ? AND b.user_id = ? LIMIT 1");
+            $q->execute([$booking_id, $user_id]);
+            $row = $q->fetch(PDO::FETCH_ASSOC);
+            if (!$row) throw new Exception('Booking not found.');
+            $calc = hp_booking_refund_calculation($row, time());
+            echo json_encode(['ok'=>true,'type'=>'booking','calc'=>$calc]);
+            exit;
+        }
+        if ($order_id > 0) {
+            $q = $pdo->prepare("SELECT o.order_id, o.total_amount, o.status FROM Orders o WHERE o.order_id = ? AND (o.user_id = ? OR EXISTS (SELECT 1 FROM payments pp WHERE pp.payment_id=o.payment_id AND pp.user_id=?)) LIMIT 1");
+            $q->execute([$order_id, $user_id, $user_id]);
+            $row = $q->fetch(PDO::FETCH_ASSOC);
+            if (!$row) throw new Exception('Order not found.');
+            echo json_encode(['ok'=>true,'type'=>'order','calc'=>[
+                'original_amount'=>(float)$row['total_amount'],
+                'used_hours'=>0,'unused_hours'=>0,'deduction_amount'=>0,
+                'final_refund'=>(float)$row['total_amount'],
+                'policy_note'=>'Order refunds are reviewed by admin. Approved/verified requests are refunded manually.'
+            ]]);
+            exit;
+        }
+        throw new Exception('Select a booking or order.');
+    } catch (Exception $e) {
+        echo json_encode(['ok'=>false,'error'=>$e->getMessage()]);
+    }
+    exit;
+}
+
 // Handle AJAX cancel order (only while the payment is not yet accepted by the admin)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'cancel_order') {
     verify_csrf_token();
@@ -408,6 +448,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
 
         $amount = 0.0;
         $payment_id = null;
+        $calc = null;
+        $refundType = 'manual';
 
         if ($order_id > 0) {
             $q = $pdo->prepare("
@@ -433,9 +475,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             }
             $amount = (float)$row['total_amount'];
             $payment_id = $row['payment_id'] ?? null;
+            $refundType = 'order_full';
         } else {
             $q = $pdo->prepare("
-                SELECT b.total_price, b.payment_id, b.status, p.status AS payment_status
+                SELECT b.booking_id, b.total_price, b.payment_id, b.status, b.booking_date, b.start_time, b.end_time, b.cancelled_at, p.status AS payment_status
                 FROM Bookings b
                 LEFT JOIN payments p ON p.payment_id = b.payment_id
                 WHERE b.booking_id = ? AND b.user_id = ?
@@ -447,11 +490,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             if (!booking_refund_requestable((string)$row['status'])) {
                 throw new Exception('Refund requests are available only for approved bookings.');
             }
-            $amount = (float)$row['total_price'];
+            $calc = hp_booking_refund_calculation($row, time());
+            $amount = (float)$calc['final_refund'];
             $payment_id = $row['payment_id'] ?? null;
+            $refundType = 'booking_partial';
+            if ($amount <= 0) {
+                throw new Exception('No refundable amount remains for this booking. ' . ($calc['policy_note'] ?? 'Used reservation time is not refundable.'));
+            }
         }
 
-        if ($amount <= 0) throw new Exception('There is no amount to process.');
+        if ($amount <= 0) throw new Exception('There is no refundable amount to process.');
 
         // Proof is required so the admin has something to verify.
         if (!isset($_FILES['proof']) || $_FILES['proof']['error'] === UPLOAD_ERR_NO_FILE) {
@@ -556,6 +604,7 @@ if (!empty($recent_order_ids)) {
 try {
     $order_stmt = $pdo->prepare("
         SELECT o.order_id, o.order_date, o.total_amount, o.status, o.payment_method,
+               o.pickup_ready_at, o.pickup_deadline_at, o.pickup_cancelled_at, o.pickup_cancel_reason,
                p.status AS payment_status
         FROM Orders o
         LEFT JOIN payments p ON o.payment_id = p.payment_id
@@ -1102,7 +1151,12 @@ foreach ($all_orders as $o) {
                                     <p class="text-[10px] text-outline mt-0.5">Order confirmed — cancellation is no longer available.</p>
                                 <?php endif; ?>
                                 <div class="mt-1 flex flex-wrap items-center gap-3">
-                                    <button onclick="viewOrder(<?php echo $oid; ?>)" class="inline-flex items-center gap-1 text-[11px] font-bold text-primary hover:underline">
+    <?php if (!empty($order['pickup_deadline_at']) && in_array($order['status'], ['Pending','Processing','Confirmed','Ready for Pickup'], true)): ?>
+                                    <?php $pdl = strtotime($order['pickup_deadline_at']); $psec = $pdl ? ($pdl - time()) : null; ?>
+                                    <div class="mt-1 text-[10px] <?php echo ($psec !== null && $psec <= 0) ? 'text-red-600 font-bold' : 'text-amber-700 font-semibold'; ?>">Pickup by <?php echo date('M d, Y h:i A', $pdl); ?><?php if ($psec !== null && $psec > 0): ?><span class="ml-1 text-on-surface-variant">(<?php echo floor($psec/3600); ?>h <?php echo floor(($psec%3600)/60); ?>m left)</span><?php elseif ($psec !== null): ?><span class="ml-1">(deadline passed)</span><?php endif; ?></div>
+                                <?php endif; ?>
+                                <?php if (!empty($order['pickup_cancelled_at'])): ?><p class="text-[10px] text-red-600 mt-0.5 font-semibold">Auto-cancelled: not picked up within 24 hours. Stock restored.</p><?php endif; ?>
+                                <button onclick="viewOrder(<?php echo $oid; ?>)" class="inline-flex items-center gap-1 text-[11px] font-bold text-primary hover:underline">
                                         <span class="material-symbols-outlined text-[14px]">visibility</span> View Order
                                     </button>
                                     <?php if (($order['payment_method'] ?? '') === 'pay_at_counter'): ?>
@@ -1154,7 +1208,12 @@ foreach ($all_orders as $o) {
                                     <p class="text-[10px] text-outline mt-0.5">Order confirmed — cancellation is no longer available.</p>
                                 <?php endif; ?>
                                 <div class="mt-1 flex flex-wrap items-center gap-3">
-                                    <button onclick="viewOrder(<?php echo $oid; ?>)" class="inline-flex items-center gap-1 text-[11px] font-bold text-primary">
+    <?php if (!empty($order['pickup_deadline_at']) && in_array($order['status'], ['Pending','Processing','Confirmed','Ready for Pickup'], true)): ?>
+                                    <?php $pdl = strtotime($order['pickup_deadline_at']); $psec = $pdl ? ($pdl - time()) : null; ?>
+                                    <div class="mt-1 text-[10px] <?php echo ($psec !== null && $psec <= 0) ? 'text-red-600 font-bold' : 'text-amber-700 font-semibold'; ?>">Pickup by <?php echo date('M d, Y h:i A', $pdl); ?><?php if ($psec !== null && $psec > 0): ?><span class="ml-1 text-on-surface-variant">(<?php echo floor($psec/3600); ?>h <?php echo floor(($psec%3600)/60); ?>m left)</span><?php elseif ($psec !== null): ?><span class="ml-1">(deadline passed)</span><?php endif; ?></div>
+                                <?php endif; ?>
+                                <?php if (!empty($order['pickup_cancelled_at'])): ?><p class="text-[10px] text-red-600 mt-0.5 font-semibold">Auto-cancelled: not picked up within 24 hours. Stock restored.</p><?php endif; ?>
+                                <button onclick="viewOrder(<?php echo $oid; ?>)" class="inline-flex items-center gap-1 text-[11px] font-bold text-primary">
                                         <span class="material-symbols-outlined text-[14px]">visibility</span> View Order
                                     </button>
                                     <?php if (($order['payment_method'] ?? '') === 'pay_at_counter'): ?>
@@ -1402,7 +1461,7 @@ foreach ($all_orders as $o) {
                         <h3 class="font-bold text-sm mb-2 flex items-center gap-2">
                             <span class="material-symbols-outlined text-primary text-lg">headset</span> Contact Support
                         </h3>
-                        <p class="text-xs text-on-surface-variant mb-4">Send us a message or email us directly at <a href="mailto:support@hipowerbc.xyz" class="text-primary font-semibold hover:underline">support@hipowerbc.xyz</a>. For urgent booking or payment issues, include your booking or order reference.</p>
+                        <p class="text-xs text-on-surface-variant mb-4">Send us a message or email us directly at <a href="mailto:hipowerbc@gmail.com" class="text-primary font-semibold hover:underline">hipowerbc@gmail.com</a>. For urgent booking or payment issues, include your booking or order reference.</p>
                         <a href="support.php?tab=contact" class="bg-white rounded-2xl border border-outline-variant/20 px-5 py-2.5 shadow-sm hover:shadow-md transition active:scale-95 text-primary font-bold text-sm flex items-center gap-2">
                             <span class="material-symbols-outlined text-[18px]">mail</span> Contact Support Center
                         </a>
@@ -1916,7 +1975,12 @@ function viewOrder(orderId) {
             var o = d.order;
             title.textContent = 'Order #' + o.number;
             var bits = [o.date];
-            if (o.payment_method) bits.push(String(o.payment_method).replace(/_/g, ' ').replace(/\b\w/g, function (m) { return m.toUpperCase(); }));
+            if (o.payment_method) {
+                var methodLabel = o.payment_method === 'pay_at_counter'
+                    ? 'Pay at the Counter'
+                    : String(o.payment_method).replace(/_/g, ' ').replace(/\b\w/g, function (m) { return m.toUpperCase(); });
+                bits.push(methodLabel);
+            }
             if (o.payment_status) bits.push('Payment: ' + o.payment_status);
             sub.textContent = bits.join(' • ');
             total.textContent = odMoney(o.total);

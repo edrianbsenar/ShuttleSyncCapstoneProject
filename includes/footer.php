@@ -41,7 +41,7 @@
                     <span class="footer-muted">(Landmark: MFS Wheels)</span>
                 </address>
                 <p class="footer-hours"><i class="fa-regular fa-clock" aria-hidden="true"></i> Mon–Sun, 9:00 AM – 10:00 PM</p>
-                <a href="mailto:info@hipowerbc.xyz">info@hipowerbc.xyz</a>
+                <a href="mailto:hipowerbc@gmail.com">hipowerbc@gmail.com</a>
             </div>
         </div>
 

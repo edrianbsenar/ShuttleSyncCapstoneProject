@@ -32,6 +32,7 @@ function order_status_info(string $s): array {
         case 'Pending':         return ['key' => 'pending',    'label' => 'Pending'];
         case 'Processing':
         case 'Confirmed':       return ['key' => 'processing', 'label' => 'Processing'];
+        case 'Ready for Pickup':return ['key' => 'ready',      'label' => 'Ready for Pickup'];
         case 'Completed':
         case 'Delivered':       return ['key' => 'completed',  'label' => 'Completed'];
         case 'Cancelled':       return ['key' => 'cancelled',  'label' => 'Cancelled'];
@@ -49,7 +50,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
             $order_id   = (int)$_POST['order_id'];
             $new_status = $_POST['status'];
 
-            $allowed = ['Processing', 'Completed', 'Cancelled'];
+            $allowed = ['Processing', 'Ready for Pickup', 'Completed', 'Cancelled'];
             if (!in_array($new_status, $allowed, true)) {
                 throw new Exception("Invalid status.");
             }
@@ -73,16 +74,29 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
                 } catch (PDOException $e) {
                     $pdo->prepare("UPDATE Orders SET status = 'Completed' WHERE order_id = ?")->execute([$order_id]);
                 }
+            } elseif ($new_status === 'Ready for Pickup') {
+                try {
+                    $pdo->prepare("UPDATE Orders SET status = 'Ready for Pickup' WHERE order_id = ?")->execute([$order_id]);
+                } catch (PDOException $e) {
+                    // fallback for enum-like deployments
+                    $pdo->prepare("UPDATE Orders SET status = 'Processing' WHERE order_id = ?")->execute([$order_id]);
+                }
             } else {
                 $pdo->prepare("UPDATE Orders SET status = ? WHERE order_id = ?")->execute([$new_status, $order_id]);
             }
 
             // Older orders may never have had stock reserved. Reserve now when
             // staff moves one to a fulfilled state (idempotent for new orders).
-            if (in_array($new_status, ['Processing', 'Completed'], true)) {
-                if (deduct_stock_for_order($pdo, $order_id) === HP_STOCK_DEDUCT_ERROR) {
-                    throw new Exception("Could not reserve stock for this order.");
+            if (in_array($new_status, ['Processing', 'Ready for Pickup', 'Completed'], true)) {
+                $deduct = deduct_stock_for_order($pdo, $order_id);
+                if ($deduct === HP_STOCK_DEDUCT_ERROR) {
+                    throw new Exception("Could not reserve stock for this order (insufficient stock or inventory error).");
                 }
+            }
+
+            $pickupMarked = null;
+            if ($new_status === 'Ready for Pickup') {
+                $pickupMarked = hp_mark_order_ready_for_pickup($pdo, $order_id);
             }
 
             // Cancelling returns exactly what was actually deducted — no double restock.
@@ -101,8 +115,14 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
                 error_log("Notification failed: " . $e->getMessage());
             }
 
+            // Ready for pickup email (after commit; non-fatal).
+            if ($new_status === 'Ready for Pickup') {
+                try { hp_send_pickup_ready_email($pdo, $order_id); } catch (Throwable $e) { error_log('Pickup ready email failed: ' . $e->getMessage()); }
+            }
+
             $label = order_status_info($new_status)['label'];
-            $success_message = "Order #ORD-" . str_pad($order_id, 5, '0', STR_PAD_LEFT) . " marked as " . $label . ".";
+            $extra = ($new_status === 'Ready for Pickup' && !empty($pickupMarked['deadline'])) ? ' Pickup deadline: ' . date('M d, Y h:i A', strtotime($pickupMarked['deadline'])) . '.' : '';
+            $success_message = "Order #ORD-" . str_pad($order_id, 5, '0', STR_PAD_LEFT) . " marked as " . $label . "." . $extra;
         } catch (Exception $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
             $error_message = "Failed to update order status: " . $e->getMessage();
@@ -114,12 +134,15 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action'])) {
 // FETCH ORDER DATA & METRICS
 // ==========================================
 $pending_count = $pdo->query("SELECT COUNT(*) FROM Orders WHERE status IN ('Pending', 'Pending Payment', 'Confirmed')")->fetchColumn() ?? 0;
-$processing_count = $pdo->query("SELECT COUNT(*) FROM Orders WHERE status = 'Processing'")->fetchColumn() ?? 0;
+$processing_count = $pdo->query("SELECT COUNT(*) FROM Orders WHERE status IN ('Processing','Ready for Pickup')")->fetchColumn() ?? 0;
 $completed_count = $pdo->query("SELECT COUNT(*) FROM Orders WHERE status IN ('Completed', 'Delivered')")->fetchColumn() ?? 0;
 
 // Fetch All Orders
+try { hp_pickup_ensure_schema($pdo); } catch (Throwable $e) {}
 $orders_stmt = $pdo->query("
-    SELECT o.order_id, o.order_date, o.total_amount, o.status, u.full_name 
+    SELECT o.order_id, o.order_number, o.order_date, o.total_amount, o.status, o.payment_method,
+           o.pickup_ready_at, o.pickup_deadline_at, o.pickup_cancelled_at, o.pickup_cancel_reason,
+           u.full_name 
     FROM Orders o 
     JOIN Users u ON u.user_id = o.user_id 
     ORDER BY o.order_date DESC, o.order_id DESC
@@ -247,6 +270,7 @@ $all_orders = $orders_stmt->fetchAll();
                                 $is_final = in_array($key, ['completed', 'cancelled'], true);
                                 if ($key === 'awaiting' || $key === 'pending') { $badge = 'bg-amber-50 text-amber-700 border border-amber-200'; }
                                 elseif ($key === 'processing') { $badge = 'bg-blue-50 text-blue-700 border border-blue-200'; }
+                                elseif ($key === 'ready') { $badge = 'bg-amber-50 text-amber-800 border border-amber-200'; }
                                 elseif ($key === 'completed') { $badge = 'bg-emerald-50 text-emerald-700 border border-emerald-200'; }
                                 else { $badge = 'bg-red-50 text-red-700 border border-red-200'; }
                             ?>
@@ -269,6 +293,14 @@ $all_orders = $orders_stmt->fetchAll();
                                     <span class="<?php echo $badge; ?> px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-widest">
                                         <?php echo htmlspecialchars($label); ?>
                                     </span>
+                                    <?php if (!empty($order['pickup_deadline_at']) && in_array($key, ['ready','processing','pending','awaiting'], true)): ?>
+                                        <div class="mt-1 text-[10px] <?php echo (strtotime($order['pickup_deadline_at']) < time()) ? 'text-red-600 font-bold' : 'text-amber-700'; ?>">
+                                            Pickup by <?php echo date('M d, h:i A', strtotime($order['pickup_deadline_at'])); ?>
+                                        </div>
+                                    <?php endif; ?>
+                                    <?php if (!empty($order['pickup_cancelled_at'])): ?>
+                                        <div class="mt-1 text-[10px] text-red-600">Auto-cancelled (pickup timeout)</div>
+                                    <?php endif; ?>
                                 </td>
                                 <td class="px-6 py-4">
                                     <div class="flex justify-center gap-1">
@@ -281,7 +313,12 @@ $all_orders = $orders_stmt->fetchAll();
                                         </button>
                                         <?php endif; ?>
                                         <?php if (!$is_final && in_array($key, ['processing', 'awaiting', 'pending'], true)): ?>
-                                        <button onclick="updateOrderStatus(<?php echo $order['order_id']; ?>, 'Completed')" class="p-2 rounded-lg text-green-600 hover:bg-green-50 transition-colors" title="Mark completed">
+                                        <button onclick="updateOrderStatus(<?php echo $order['order_id']; ?>, 'Ready for Pickup')" class="p-2 rounded-lg text-amber-600 hover:bg-amber-50 transition-colors" title="Mark ready for pickup (starts 24h countdown)">
+                                            <span class="material-symbols-outlined text-[20px]">storefront</span>
+                                        </button>
+                                        <?php endif; ?>
+                                        <?php if (!$is_final && in_array($key, ['processing', 'ready', 'awaiting', 'pending'], true)): ?>
+                                        <button onclick="updateOrderStatus(<?php echo $order['order_id']; ?>, 'Completed')" class="p-2 rounded-lg text-green-600 hover:bg-green-50 transition-colors" title="Mark completed / picked up">
                                             <span class="material-symbols-outlined text-[20px]">check_circle</span>
                                         </button>
                                         <?php endif; ?>

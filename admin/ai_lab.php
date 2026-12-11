@@ -143,7 +143,7 @@ foreach ($stroke_stats_raw as $key => $count) {
 // Sort heatmap by percentage descending
 arsort($heatmap_data);
 
-// Full leaderboard is shared by the page, details view, and CSV export.
+// Full leaderboard is shared by the page and details view.
 $full_leaderboard_stmt = $pdo->query("
     SELECT u.full_name, u.skill_level, ROUND(AVG(a.accuracy_score), 1) AS avg_score,
            COUNT(a.log_id) AS total_scans
@@ -153,18 +153,6 @@ $full_leaderboard_stmt = $pdo->query("
     ORDER BY avg_score DESC, total_scans DESC, u.full_name ASC
 ");
 $full_leaderboard = $full_leaderboard_stmt->fetchAll(PDO::FETCH_ASSOC);
-
-if (isset($_GET['export']) && $_GET['export'] === 'csv') {
-    header('Content-Type: text/csv; charset=utf-8');
-    header('Content-Disposition: attachment; filename="hi-power-ai-leaderboard-' . date('Y-m-d') . '.csv"');
-    $out = fopen('php://output', 'w');
-    fputcsv($out, ['Rank', 'Player', 'Skill Level', 'Average Accuracy', 'Total Scans']);
-    foreach ($full_leaderboard as $idx => $player) {
-        fputcsv($out, [$idx + 1, $player['full_name'], $player['skill_level'] ?? 'Player', $player['avg_score'], $player['total_scans']]);
-    }
-    fclose($out);
-    exit;
-}
 ?>
 <!DOCTYPE html>
 <html class="light" lang="en">
@@ -188,7 +176,6 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
                 </p>
             </div>
             <div class="hp-page-actions no-print">
-                <a href="ai_lab.php?export=csv" class="hp-action hp-action--primary"><span class="material-symbols-outlined">download</span> Export CSV</a>
                 <button type="button" onclick="window.print()" class="hp-action"><span class="material-symbols-outlined">print</span> Print</button>
                 <button type="button" onclick="document.getElementById('aiDetailAnalytics').scrollIntoView({behavior:'smooth'})" class="hp-action"><span class="material-symbols-outlined">query_stats</span> Detail Analytics</button>
             </div>
@@ -479,7 +466,6 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         <section id="fullLeaderboard" class="hidden mt-8 bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
             <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5">
                 <div><h2 class="text-xl font-bold text-slate-900">Full AI Leaderboard</h2><p class="text-sm text-slate-500 mt-1">Ranked by average accuracy, then total scans.</p></div>
-                <a href="ai_lab.php?export=csv" class="hp-action hp-action--primary no-print"><span class="material-symbols-outlined">download</span> Export CSV</a>
             </div>
             <div class="overflow-x-auto"><table class="w-full text-left min-w-[620px]"><thead><tr><th class="p-3">Rank</th><th class="p-3">Player</th><th class="p-3">Skill level</th><th class="p-3">Average accuracy</th><th class="p-3">Scans</th></tr></thead><tbody>
             <?php if (!$full_leaderboard): ?><tr><td colspan="5" class="p-6 text-center text-slate-500">No leaderboard data available yet.</td></tr><?php endif; ?>
